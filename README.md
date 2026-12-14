@@ -1,8 +1,24 @@
-# Agent-Ops-Nexus
+<p align="center">
+  <a href="https://ly-systems-lab.github.io/Agent-Ops-Architecture/">
+    <img src="assets/banner.jpg" alt="AO · Nexus" width="100%">
+  </a>
+</p>
 
-**为多平台打造的重算力 Agent 控制台与运维网关**
+<h1 align="center">Agent-Ops-Nexus</h1>
 
-同一份内核已在**飞书**与 **Slack** 上真机打通 —— **平台是入口，不是身份。**
+<p align="center"><b>为多平台打造的重算力 Agent 控制台与运维网关</b></p>
+
+<p align="center">
+  <a href="LICENSE"><img alt="License: Apache-2.0" title="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2E7D32?style=flat-square"></a>
+  <a href="../../releases"><img alt="Version 2.2.2" title="最新发行版：v2.2.2" src="https://img.shields.io/badge/version-2.2.2-0A7EA4?style=flat-square"></a>
+  <a href="platforms/README.md"><img alt="Platforms: 3" title="聊天平台：企业微信 / 飞书 / Slack（均已真机验收）" src="https://img.shields.io/badge/platforms-3-4B67B4?style=flat-square"></a>
+  <a href="docs/field-reports/README.md"><img alt="Harnesses: 4" title="Agent 运行器：Claude Code / Codex / OpenCode / DSH" src="https://img.shields.io/badge/harnesses-4-4B67B4?style=flat-square"></a>
+  <a href="docs/claude-code-wecom-guide.md"><img alt="Docs: human + AI agent" title="接入指南：人 + AI Agent 双读者" src="https://img.shields.io/badge/docs-human%20%2B%20AI%20agent-6A1B9A?style=flat-square"></a>
+  <a href="requirements.txt"><img alt="Dependencies: 4" title="第三方依赖：4 个" src="https://img.shields.io/badge/dependencies-4-lightgrey?style=flat-square"></a>
+  <a href="docs/feedback/README.md"><img alt="Feedback: real users" title="真实用户反馈区" src="https://img.shields.io/badge/feedback-real%20users-brightgreen?style=flat-square"></a>
+</p>
+
+> 同一份内核已在**飞书**与 **Slack** 上真机打通 —— **平台是入口，不是身份。**
 
 > 🔗 **AO 系统** · [🧠 控制面（本仓）](https://github.com/Ly-Systems-Lab/Agent-Ops-Nexus) · [🔌 数据面 · Edge-Hub](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub) · [🔭 总蓝图 · Architecture](https://github.com/Ly-Systems-Lab/Agent-Ops-Architecture)
 >
