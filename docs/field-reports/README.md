@@ -31,8 +31,11 @@
 | [OpenCode](opencode.md) | `2.2.5` | DeepSeek V4.1 Flash 1017 | 通过 | 非交互模式下 `ask` 会被**静默自动拒绝** —— 要审批就必须走常驻服务 |
 | [Codex](codex.md) | `0.166.0-alpha.6` | DeepSeek V4.1 Flash 1017 | 通过 | `/new` 之后模型会**自己翻本机会话文件**，把旧内容捞回来 |
 | [DSH](dsh.md) | `0.1.1-rc.2` | DeepSeek V4.1 Flash 1017 | 通过 | 审批是唯一一个「**语义同构、管路不同**」的适配点 —— 不是改个字段名就能接 |
+| [Hermes](hermes.md) | `0.23.6` | DeepSeek Flash（Hermes 自身配置） | 通过（企业微信私聊端到端 + 审批卡；群聊/自启/平台拒绝按钮未测） | 审批靠 **ACP `session/request_permission` + Hermes `pre_tool_call` hook**（不是 Hermes 自带闸门）；杀 CLI 进程树 ≠ 停任务，ACP 的 `session/cancel` 才真停；`/new` 不继承对话但长期 memory 仍在 |
 
-> 三份都是**真机验收完成后**写的，不是计划书。
+> 前三份都是**真机验收完成后**写的，不是计划书。
+> Hermes 这份是**适配器 + runner/hook 真机探针 + 企业微信私聊端到端（收发/气泡/审批卡/`/status`/`/new`）通过**（群聊/自启/平台拒绝按钮未测）；
+> 审批已接线（`CC_APPROVAL=1` 可启动，启动自检不过仍 fail-closed）。
 > 我们自己的 Claude Code 实现就是本仓这份代码，所以不单独记。
 
 ---

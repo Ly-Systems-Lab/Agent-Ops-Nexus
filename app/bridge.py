@@ -675,11 +675,14 @@ def main():
     # "绕过包装器（拒绝）"。关掉就写 `CC_GATE_SHIM=0`（这时回到 hook 自己判读写）。
     if cfg_bool("CC_GATE_SHIM", True):
         if harness not in ("", "claude"):
-            # `inject` 只喂给 `Runner`（Claude）；OpenCode 的拦截点是
-            # `permission.asked`（规则里 shell / write / edit 都是 ask），不经过 shim。
+            # 包装器只服务 Claude 的 dws 闸门（shim + hook）；别的 harness 拿到 inject 也没用：
+            # OpenCode 走 permission 规则，Hermes 根本不加载这套 shim 拦截层。
             # 这里**不造** shim：造了也没人继承，日志却说"闸门已挂上" = 假安全感。
-            log.info("[gate] CC_HARNESS=%s：执行面拦截走 permission 规则，不挂 shim",
-                     harness)
+            if harness == "opencode":
+                log.info("[gate] CC_HARNESS=opencode：执行面拦截走 permission 规则，不挂 shim")
+            else:
+                log.info("[gate] CC_HARNESS=%s：不走 Claude 的 dws 闸门（没有这一层），不挂 shim",
+                         harness)
         else:
             try:
                 # 只为**装了的** CLI 生成 shim：没装的话让 shell 照常报 command not found，
@@ -776,8 +779,30 @@ def main():
             sources=cfg("CC_SETTING_SOURCES", "project,local"),
             cwd=cc_cwd,
         )
+    elif harness == "hermes":
+        from core.harness_hermes import DEFAULT_MAX_TURNS, DEFAULT_TOOLSETS, HermesRunner
+        runner = HermesRunner(
+            exe=cfg("CC_HERMES_EXE"),
+            model=cfg("CC_HERMES_MODEL"),
+            provider=cfg("CC_HERMES_PROVIDER"),
+            toolsets=cfg("CC_HERMES_TOOLSETS", DEFAULT_TOOLSETS),
+            timeout=cfg_int("CC_TIMEOUT_SEC", 600),
+            max_turns=cfg_int("CC_HERMES_MAX_TURNS", DEFAULT_MAX_TURNS),
+            ignore_rules=cfg_bool("CC_HERMES_IGNORE_RULES", True),
+            acp_exe=cfg("CC_HERMES_ACP_EXE"),
+        )
+        if not runner.available():
+            log.warning("[main] 找不到 Hermes 可执行文件：%s"
+                        "（装 Hermes，或把 .env 的 CC_HERMES_EXE 写成展开后的绝对路径）",
+                        runner.exe or "<未配置>")
+        log.info("[hermes] 工具集=%s（未开审批时默认只读 %s；要读写本机文件或执行命令须显式设 "
+                 "CC_HERMES_TOOLSETS）", runner.toolsets, DEFAULT_TOOLSETS)
+        if cfg_bool("CC_APPROVAL", False):
+            log.info("[hermes] 审批模式：走 hermes-acp（session/request_permission + "
+                     "pre_tool_call hook → .req.json/.decision）；ACP=%s",
+                     runner.acp_exe or "（未找到）")
     else:
-        log.error("[main] 未知 CC_HARNESS=%r（可用：claude / opencode）", harness)
+        log.error("[main] 未知 CC_HARNESS=%r（可用：claude / opencode / hermes）", harness)
         return 2
     # 单实例保护：自启 + 手动启动/测试同时跑 = 双份回复、双份执行。
     # ⚠️ 互斥量**按平台分开**：两个平台是不同的机器人、不同的长连接，
@@ -840,6 +865,22 @@ def main():
             # 这里不跑 hook 自检；能否真正弹卡由适配器的会话权限规则保证。
             log.info("[approval] OpenCode harness：审批走 permission 事件，"
                      "跳过 Claude hook 自检")
+        elif getattr(runner, "name", "") == "hermes":
+            # 审批接线：ACP `session/request_permission` + Hermes 侧 `pre_tool_call` hook
+            # （`tools/hermes_approval_hook.py`，只对注册表里的桥会话生效）→ 桥的
+            # `.req.json → .decision` 卡片协议。三条前置缺一条就**拒绝启动**（fail-closed），
+            # 不静默降级成「看起来有审批」。
+            from core.harness_hermes import approval_problem
+            why = approval_problem(runner.exe, runner.acp_exe)
+            if why:
+                log.error("[approval] 你设了 CC_APPROVAL=1，但 CC_HARNESS=hermes 的审批**没装好** —— 拒绝启动。")
+                log.error("[approval] 原因：%s", why)
+                log.error("[approval] 修法：① 装好 Hermes（带 hermes-acp）；② 运行 "
+                          "`python -X utf8 tools/install_hermes_hook.py` 安装/同意 pre_tool_call hook。")
+                log.error("[approval] 不想要审批就把 .env 的 CC_APPROVAL 改成 0（默认只读工具集仍生效）。")
+                return 5
+            log.info("[approval] Hermes harness：审批 = ACP permission 请求 + pre_tool_call hook → "
+                     "桥的 .req.json/.decision 协议（edit 写/改 + 所有非只读工具/命令都会弹卡）")
         else:
             for label, d in cwd_checks:
                 ok_cfg, why_cfg = approval_configured(d, runner.sources)
@@ -888,6 +929,10 @@ def main():
         # 读出来只会误导（"白名单已加载" ≠ "OpenCode 会按它放行"）。
         if getattr(runner, "name", "claude") == "opencode":
             log.info("[approval] OpenCode harness：命令拦截由会话 permission 规则负责，"
+                     "不读 interop/dws_effects.json")
+        elif getattr(runner, "name", "") == "hermes":
+            # 走不到这里（hermes + CC_APPROVAL=1 在上面就拒绝启动了），写出来防将来改回去。
+            log.info("[approval] Hermes harness：没有 Claude 的 dws 拦截层，"
                      "不读 interop/dws_effects.json")
         else:
             for label, d in cwd_checks:

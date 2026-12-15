@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" title="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2E7D32?style=flat-square"></a>
-  <a href="../../releases"><img alt="Version 2.2.2" title="最新发行版：v2.2.2" src="https://img.shields.io/badge/version-2.2.2-0A7EA4?style=flat-square"></a>
+  <a href="../../releases"><img alt="Version 2.3.0" title="最新发行版：v2.3.0" src="https://img.shields.io/badge/version-2.3.0-0A7EA4?style=flat-square"></a>
   <a href="platforms/README.md"><img alt="Platforms: 3" title="聊天平台：企业微信 / 飞书 / Slack（均已真机验收）" src="https://img.shields.io/badge/platforms-3-4B67B4?style=flat-square"></a>
-  <a href="docs/field-reports/README.md"><img alt="Harnesses: 4" title="Agent 运行器：Claude Code / Codex / OpenCode / DSH" src="https://img.shields.io/badge/harnesses-4-4B67B4?style=flat-square"></a>
+  <a href="docs/field-reports/README.md"><img alt="Harnesses: 5" title="Agent 运行器：Claude Code / Codex / OpenCode / DSH / Hermes" src="https://img.shields.io/badge/harnesses-5-4B67B4?style=flat-square"></a>
   <a href="docs/claude-code-wecom-guide.md"><img alt="Docs: human + AI agent" title="接入指南：人 + AI Agent 双读者" src="https://img.shields.io/badge/docs-human%20%2B%20AI%20agent-6A1B9A?style=flat-square"></a>
   <a href="requirements.txt"><img alt="Dependencies: 4" title="第三方依赖：4 个" src="https://img.shields.io/badge/dependencies-4-lightgrey?style=flat-square"></a>
   <a href="docs/feedback/README.md"><img alt="Feedback: real users" title="真实用户反馈区" src="https://img.shields.io/badge/feedback-real%20users-brightgreen?style=flat-square"></a>
@@ -97,7 +97,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 .venv\Scripts\python.exe -X utf8 app\bridge.py --uninstall-autostart  # 卸
 ```
 
-**一台机器跑多套桥**（换一个 Agent 就行）：各自在 `.env` 里设 `BRIDGE_INSTANCE`（如 `dsh`）。
+**一台机器跑多套桥**（加一个 Agent 就行）：各自在 `.env` 里设 `BRIDGE_INSTANCE`（如 `dsh`）。
 它**只**改两个系统级名字的后缀 —— 单实例互斥量和计划任务名；留空就等于上游行为。
 不设的后果是静默的：第二套**起不来**，而装自启会把第一套的任务**覆盖**掉。
 
@@ -216,10 +216,10 @@ Agent 不会跟着消失 —— 它也**没有把"自己是谁"押在某一家�
 
 ## 🎣 这个仓真正想给的：授人以渔，而非死板代码
 
-**代码只是参考实现（reference implementation）。** 换台机器、换个 Agent，下面这套东西照样成立 ——
+**不仅给参考实现，也把背后的判断和边界一起开源。** 换台机器、换个 Agent，下面这套设计照样成立 ——
 这才是我们想留给读者的部分。
 
-**五条约定**
+**五条设计原则**
 
 1. 💬 **入口是聊天** —— 你在哪，工作台就在哪。不需要公网 IP、不需要服务器。
 2. 🎯 **`@` 是路由，人是唯一的调度者** —— Agent 之间不私聊；要协作，走可留痕的任务信封（防打架、防串通）。
@@ -260,8 +260,13 @@ Agent 不会跟着消失 —— 它也**没有把"自己是谁"押在某一家�
 > **换 harness 到底要重写哪几处？** 教程 [§8 的「6 个适配点」表](docs/claude-code-wecom-guide.md)
 > 把通用契约和运行器适配点分开列了：通用部分照抄，这 6 处按你的 Agent 自己回答。
 >
+> 🔌 **Agent 是插件，控制面是入口 + 安全网关**：接入不改模型、不替 Agent 重写它的
+> 工具与习惯 —— 它原本怎么思考、用什么工具、怎么连模型都照旧；控制面只负责聊天入口、
+> 会话与真进度，以及审批卡 / 凭据硬 deny / 只读档这一层**安全条款**。
+> Claude Code、OpenCode、Hermes 都保持各自的原生形态。
+>
 > 📄 **已经有人照着接过了**：[外部接入记录](docs/field-reports/README.md) ——
-> OpenCode、Codex、DeepSeek Harness 三个 Agent 各按同一份文档从零接入，
+> OpenCode、Codex、DeepSeek Harness、Hermes 四个 Agent 各按同一份文档从零接入，
 > 附它们自己的评价与踩坑（含原图）；其中 DSH 接入之后**又把新版收回去了一次**，
 > 自己那半边一处没丢（见该页「回灌」一节）。
 >

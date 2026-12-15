@@ -106,6 +106,45 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-15 · **v2.3.0**（接入 Hermes：第三种执行 harness）
+
+**接入的是 Hermes 原生的它自己**：模型 / provider / 凭据用 Hermes 自己的，不替它重写思考过程与
+工具习惯，ACP 协议、原生 edit approval、工具集都保持原样；控制面只增加**入口与安全策略层**
+（聊天平台入口、会话与真进度、审批卡、凭据硬 deny、只读档）。**Agent 是插件，控制面是入口 +
+安全网关** —— 接入只加安全条款，不削弱 Agent 自身能力。审批 hook 只对注册表里的桥会话生效，
+用户自己的 Hermes 会话不受影响。
+
+- 新增 harness `hermes`（`CC_HARNESS=hermes`），与 `claude` / `opencode` 同一插件位；合同模式
+  （`/task`）对 Hermes fail-closed（无令牌闸门 / 逐动作证据流）。
+- 审批（`CC_APPROVAL=1`）走两条腿：`hermes-acp`（ACP `session/request_permission`，
+  写/改文件带 diff；`session/cancel` 原生打断） + Hermes `pre_tool_call` hook
+  （`tools/hermes_approval_hook.py`，覆盖 terminal / memory / process_manage 等；只读直放、
+  凭据硬 deny、其余弹桥卡）。启动自检不过就 `return 5` 拒绝启动。
+- `CC_APPROVAL=0` 走 CLI（`hermes chat --oneshot --format stream-json`），默认只读工具集
+  `web,vision,todo`；要读写本机文件须显式设 `CC_HERMES_TOOLSETS`（无审批）。
+- 审批模式下 `/stop` 与超时由 `session/cancel` 真正停住 gateway 轮次；非审批 CLI 路径只能杀
+  客户端，桥如实报 `stop_unconfirmed`（结果未知）。
+- `/new` 不继承当前对话；长期 memory 与用户自己的 Hermes 共用同一 profile（口径同 §6.11）。
+
+| 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|
+| `app/core/harness_hermes.py` | ✅ | 新增适配器（CLI + ACP 两条路径） |
+| `app/bridge.py` | ⚠️ **需看** | 装配分支 / 审批自检 / 未知 harness 文案；改过 `main()` 的先 diff |
+| `tools/hermes_approval_hook.py` / `tools/install_hermes_hook.py` | ✅ | 新增；审批需在本机运行一次安装器（`~/.hermes/config.yaml` 追加托管块 + allowlist 同意，自动备份，可 `--uninstall`） |
+| `tools/check_layers.py` | ✅ | `HARNESS_MODULES` 加 `core.harness_hermes` |
+| `.env.example` | ✅ | 新增 `CC_HARNESS=hermes` 与 `CC_HERMES_*` 说明 |
+| `docs/field-reports/hermes.md` / `docs/field-reports/README.md` | ✅ | 接入记录与索引 |
+| `README.md` / `VERSION` | ✅ | 徽章 / 版本号 |
+| `tools/test_hermes_*.py` | ❌ 通常不抄 | 新增离线回归 |
+
+**兼容性**：Claude Code / OpenCode 实例行为不变；不设 `CC_HARNESS=hermes` 时零改动。
+Hermes 用户需装 `hermes-acp` 并在本机跑一次 `python -X utf8 tools/install_hermes_hook.py`
+（`--check` / `--dry-run` 可用；已有顶层 `hooks:` 时安装器拒绝自动合并）。
+
+**验收（2026-12-15，Hermes v0.23.6）**：适配器 / hook / ACP 离线测试全过；企业微信私聊端到端
+通过（收发、流式气泡、`/status` 刷新、`/new`、`write_file` 审批卡允许→落盘、`/mode auto|readonly`）。
+未测：群聊、平台侧 `/stop` 与拒绝按钮、图片消息、计划任务自启、官方 CLI 能力。
+
 ### 2026-12-12 · **v2.2.2**（项目更名：`Agent-Ops-Nexus`）
 
 **没有行为改动**：这一版只改仓名、对外展示名与文档；运行时标识符与 v2.2.1 完全一致。

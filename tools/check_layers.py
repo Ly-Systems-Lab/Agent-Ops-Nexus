@@ -50,7 +50,8 @@ KERNEL_FILES = {
     "bridge_core.py", "task_flow.py", "ledger.py", "audit.py", "audit_llm.py",
     "criteria.py", "store.py", "modes.py", "control.py", "children.py",
 }
-HARNESS_MODULES = ("core.runner", "core.harness_opencode", "core.harness_openclaw")
+HARNESS_MODULES = ("core.runner", "core.harness_opencode", "core.harness_openclaw",
+                   "core.harness_hermes")
 
 
 def strip_comments(src):
