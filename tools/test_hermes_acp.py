@@ -230,8 +230,12 @@ def test_basic_and_resume():
     check("文本拼自 agent_message_chunk", "hello " in res.get("text", "") and "REG=1" in res.get("text", ""),
           repr(res.get("text")))
     check("进度回调（ACP tool_call → 中文短语）", prog == [("运行 ls -la", 1)], repr(prog))
-    check("上下文 footer 逐字契约", res.get("usage_footer") == "\n\n> 📊 上下文 2.5% (5.0k/200.0k)",
-          repr(res.get("usage_footer")))
+    check("上下文真实数值（used/size）由 harness 上报",
+          res.get("context_usage") == {"used": 5000, "size": 200000},
+          repr(res.get("context_usage")))
+    check("默认文案由 AO 内核统一渲染（逐字契约不变）",
+          hh.usage_footer_from(5000, 200000) == "\n\n> 📊 上下文 2.5% (5.0k/200.0k)",
+          repr(hh.usage_footer_from(5000, 200000)))
     check("注册表文件在轮次结束后清理",
           not os.path.exists(os.path.join(reg, "fake-sid-1.json")))
     check("工具计数/事件计数", res.get("tools") == 1 and res.get("events", 0) >= 3,

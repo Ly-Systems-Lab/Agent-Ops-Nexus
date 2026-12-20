@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(
 
 import bridge  # noqa: E402
 
+from core import context_footer  # noqa: E402
+
 FAIL = []
 BOT_ID = "aibTESTBOTID000000000000000000000"   # 打桩用，非真实凭据
 
@@ -318,8 +320,10 @@ def test_runner_stream():
           prog == ["读 p/a.py", "运行 列目录"], repr(prog))
     check("增量读：工具计数与事件数都对", res["tools"] == 2 and res["events"] == 4,
           f"tools={res['tools']} events={res['events']}")
-    check("增量读：usage footer 照旧（modelUsage 字段不变）",
-          "上下文" in res["usage_footer"], res["usage_footer"].strip()[:30])
+    check("增量读：只上报真实 context_usage（used/size），文案交给内核",
+          res.get("context_usage") == {"used": 35, "size": 1000}
+          and res.get("usage_footer") == "",
+          repr((res.get("context_usage"), res.get("usage_footer"))))
     check("增量读：session_id 取 result 的", res["session_id"] == "S1", repr(res["session_id"]))
     check("增量读：正常路径不落盘原始流", res["raw_path"] is None and not res["stream_failed"])
 
@@ -880,7 +884,10 @@ def test_runner():
     res = r.run("记住这个数字：42。只回复 好。", None, work)
     check("首轮成功", res["ok"], f"rc={res['rc']} {res['duration']}s")
     check("拿到 session_id", bool(res["session_id"]))
-    check("有 usage footer", bool(res["usage_footer"]), res["usage_footer"].strip()[:40])
+    check("有真实上下文占用（context_usage）",
+          bool(res.get("context_usage"))
+          and context_footer.render_footer(**res["context_usage"]).strip().startswith("> 📊 上下文"),
+          repr(res.get("context_usage")))
 
     res2 = r.run("我刚才让你记住的数字是多少？只回复数字。", res["session_id"], work)
     check("续会话成功", res2["ok"])

@@ -106,6 +106,41 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-20 · **v2.3.1**（上下文回显抽为 AO 通用契约）
+
+**上下文回显不再是某个 harness 自己拼的字符串**：开关、真实数值、文案三层分清楚 ——
+开关归 AO 内核统一管；真实数值由具体 harness / 接入方 Agent 上报；默认文案由 AO 渲染，
+也允许按平台/风格自定义（不提供 `.env` / UI 配置项）。
+
+- 新增 `app/core/context_footer.py`：默认模板
+  `DEFAULT_TEMPLATE = "\n\n> 📊 上下文 {pct:.1f}% ({used}/{win})"`（可自定义；坏模板退回默认）。
+- harness 结果新增 `context_usage = {"used": int, "size": int}`；旧的 `usage_footer`
+  字符串保留兼容、仍受开关约束。
+- `CC_SHOW_USAGE` 对所有 harness 统一生效：`0` 只关回复尾部 footer；`/status` 的
+  「上下文」行仍显示最近一次真实数值（现在显示干净的 `x% (m/n)`）。
+- 修复 Hermes（ACP 模式）此前无视 `CC_SHOW_USAGE` 的问题；Claude Runner 只上报数值；
+  OpenCode 交 `None`（不冒充）。
+- README 补充可自定义文案示例（活力值 / 🧠 记忆装载 / DSH 大肥鱼 鱼力值）；徽章改为
+  **Agent-agnostic**（不再用具体数字限制，已实测含 Claude Code / Codex / Hermes / DSH /
+  OpenCode / OpenClaw / Bit）；补「移动端 Agent 端点 · dsh-go」索引与企微「内容由AI生成」
+  提示的观感差异一句话。
+
+| 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|
+| `app/core/context_footer.py` | ✅ | 新增：AO 通用契约（开关 / 模板 / 渲染 / 兼容） |
+| `app/core/bridge_core.py` | ⚠️ **需看** | `_usage_footer()` 统一开关/渲染；`/status` 上下文行；改过回执路径先 diff |
+| `app/core/runner.py` / `harness_hermes.py` / `harness_opencode.py` | ⚠️ **需看** | 改为上报 `context_usage`；自研 harness 适配器同步 |
+| `app/bridge.py` | ✅ | `_init_common` 读 `CC_SHOW_USAGE`；Runner 兼容传参 |
+| `app/core/text.py` | ✅ | 旧 `usage_footer()` 保留为兼容入口 |
+| `.env.example` | ✅ | `CC_SHOW_USAGE` 注释更新 |
+| `README.md` / `docs/claude-code-wecom-guide.md` §6.7 / `docs/field-reports/` | ✅ | 通用契约与可自定义文案说明 |
+| `tools/test_context_footer.py` | ❌ 通常不抄 | 新增离线回归；`test_phase1.py` / `test_hermes_acp.py` 断言同步 |
+
+**兼容性**：旧 harness 只返回 `usage_footer` 字符串仍可用（仍受内核开关约束）；未设
+`CC_SHOW_USAGE` 默认开启。
+**验收（2026-12-20）**：新增 `test_context_footer` + `check_layers` + 全部离线套件 rc=0；
+未做真机复测（真机只验过默认文案与原有 footer 路径）。
+
 ### 2026-12-15 · **v2.3.0**（接入 Hermes：第三种执行 harness）
 
 **接入的是 Hermes 原生的它自己**：模型 / provider / 凭据用 Hermes 自己的，不替它重写思考过程与

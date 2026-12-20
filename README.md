@@ -10,9 +10,9 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" title="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2E7D32?style=flat-square"></a>
-  <a href="../../releases"><img alt="Version 2.3.0" title="最新发行版：v2.3.0" src="https://img.shields.io/badge/version-2.3.0-0A7EA4?style=flat-square"></a>
+  <a href="../../releases"><img alt="Version 2.3.1" title="最新发行版：v2.3.1" src="https://img.shields.io/badge/version-2.3.1-0A7EA4?style=flat-square"></a>
   <a href="platforms/README.md"><img alt="Platforms: 3" title="聊天平台：企业微信 / 飞书 / Slack（均已真机验收）" src="https://img.shields.io/badge/platforms-3-4B67B4?style=flat-square"></a>
-  <a href="docs/field-reports/README.md"><img alt="Harnesses: 5" title="Agent 运行器：Claude Code / Codex / OpenCode / DSH / Hermes" src="https://img.shields.io/badge/harnesses-5-4B67B4?style=flat-square"></a>
+  <a href="docs/field-reports/README.md"><img alt="Agent-agnostic" title="Agent-agnostic：已实测 Claude Code / Codex / OpenCode / DSH / Hermes / OpenClaw / Bit（含不同设备 / 系统）" src="https://img.shields.io/badge/agent--agnostic-plug--in-4B67B4?style=flat-square"></a>
   <a href="docs/claude-code-wecom-guide.md"><img alt="Docs: human + AI agent" title="接入指南：人 + AI Agent 双读者" src="https://img.shields.io/badge/docs-human%20%2B%20AI%20agent-6A1B9A?style=flat-square"></a>
   <a href="requirements.txt"><img alt="Dependencies: 4" title="第三方依赖：4 个" src="https://img.shields.io/badge/dependencies-4-lightgrey?style=flat-square"></a>
   <a href="docs/feedback/README.md"><img alt="Feedback: real users" title="真实用户反馈区" src="https://img.shields.io/badge/feedback-real%20users-brightgreen?style=flat-square"></a>
@@ -22,7 +22,7 @@
 
 > 🔗 **AO 系统** · [🧠 控制面（本仓）](https://github.com/Ly-Systems-Lab/Agent-Ops-Nexus) · [🔌 数据面 · Edge-Hub](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub) · [🔭 总蓝图 · Architecture](https://github.com/Ly-Systems-Lab/Agent-Ops-Architecture)
 >
-> 企业微信（推荐）可作为你的调度台：Claude Code 等重算力 Agent 在这里被指挥、被看见、被拦下
+> 多家主流 IM 平台可作为你的调度台：Claude Code / Codex / Hermes / DSH / OpenCode / OpenClaw / Bit（自研）等 Agent 可在此被指挥、被看见、被拦下
 > （流式进度、打断、权限拦截），原生打通 MQTT 还能直接触达物理世界。
 >
 > 它是 **AO 系统里的「控制面」**：
@@ -36,6 +36,8 @@
 > 🔌 **它同时是「联邦式中枢」的插座**：入口可以是企微 / 飞书 / Slack，
 > 执行面可以是本机 / 设备 / 钉钉 / 飞书 —— 官方能力当插件，本项目只做那层闸门。
 > 见下方「**插座与插件**」一节。
+>
+> 📱 **移动端 Agent 端点**：Android 手机上的 DSH 通过数据面的 [`dsh-go` 适配层](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub/tree/main/integrations/dsh-go) 接入总线（MQTT + mTLS，`ask` / `status` / `stop`）—— 补上 AO 在移动端 Agent 的空白。
 
 ## 🎬 演示
 
@@ -111,7 +113,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | **CC/DSH等（Agent）** | 你的电脑 | **动手**：读代码、改文件、跑命令，结果回到同一个气泡 |
 | **官方云端大模型机器人** | 企微官方（**普通模式，免费**） | **答疑**：名词解释、代码讲解、思路讨论 —— 不动手，也不碰你的机器 |
 | 其它 Agent 终端 | 树莓派 / 另一台电脑 / Codex… | 各自的工作区；协作走任务信封 |
-| **端侧设备机器人** | P4 面板 / C3 小电视 | **物理世界**：显示、播放、采集 —— 而且它们也在群里、也能被 `@` |
+| **端侧设备机器人** | 能联网 + 可编程的设备 | **物理世界**：显示、播放、采集 —— 而且它们也在群里、也能被 `@` |
 
 > 关键点：这些机器人在**平台上看不见彼此的对话**（平台只把 `@` 自己的消息推给谁）。
 > 所以"一个群里好几个 AI"不会变成"AI 互相打架"；要协作也不是私聊，
@@ -119,10 +121,10 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 
 ```
 【组织层】企微群 = 入口 / 会议室 / 审计记录        ← 你是唯一的仲裁收口
-   你 ──@──▶ CC（本机 Claude Code）        ← 动手
+   你 ──@──▶ 本机 Agent 终端      ← 动手
      ──@──▶ 官方云端大模型机器人            ← 答疑（免费）
      ──@──▶ 其它 Agent 终端（树莓派 / Codex / …）
-     ──@──▶ 设备机器人（P4 面板 / C3 小电视）
+     ──@──▶ 设备机器人（能联网 + 可编程的设备，可参考 P4 / C3）
 
 【设备层】MQTT / HTTP = 设备总线
    Agent ──▶ 端侧设备（它们同时也在群里，可以被 @）
@@ -155,7 +157,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | 忙碌语义 | 处理中再发 → 回「忙碌中…本条已忽略」，**丢弃不排队**（防输入轰炸） |
 | 长回答 | 先整条发；只有被平台 `40058` 拒了才切片（每片等回执，失败会明说哪段没送到） |
 | **图片** | 发图片给它 → 解出直链、落盘 → 提示模型用**你自己的读图工具**打开（Claude Code 里是 `Read`）。**能不能"看见"取决于所接模型是否支持图像输入**：图存在系统临时目录，下一轮说"刚才那张图"还在。⚠️ 企微的图是**加密**的（AES-256-CBC、**填充块 32 字节**），解密需要 `pycryptodome`。⚠️ **一条消息只有一种类型**：图文不能同一条（平台判「形式不符」），说明要另发一条；**文件消息入站不支持**，会明确回「目前支持文本和图片消息」，但**出站**推文件是通的（走官方 CLI） |
-| 上下文余量 | 每条回复尾部 `📊 上下文 x% (m/n)`：分母取 `modelUsage.contextWindow`，分子取**本轮最后一次 assistant 调用的 usage**（不是累计值） |
+| **上下文余量**<br>（AO 通用回显） | 每条回复尾部默认 `📊 上下文 x% (m/n)`（**默认开启**；`CC_SHOW_USAGE=0` 只关回复尾部回显，`/status` 仍显示）。**这是控制面的通用契约，不绑定具体 Agent / 平台**：harness 只上报真实数值（used / 窗口），渲染、默认文案、开关统一由 AO 管 —— 换 Agent 或接自研 IM 都不会自造格式。**文案可自定义**：默认模板集中在 `app/core/context_footer.py` 一处，也可让接入的 Agent 按环境改写（示例见下方） |
 | **真进度** | 气泡显示「正在跑（12s · 第 3 步）+ 当前工具」；**变化才推**，附 60s 兜底心跳 |
 | **模板卡片** | `/status` = 刷新 / 清空 / 停止。⚠️ 按钮文字**只有 2 个字的余量**：4 个字会被截成「清...」 |
 | **审批卡片** | `Bash`/`Write`/`Edit` 先发「允许 / 拒绝」，点了才执行；只读直放。**仅全自动档位下有效**；开启后群聊 + 私聊都挂卡，**免不免卡按发消息的人**（`CC_APPROVAL_AUTO_USERS`） |
@@ -165,7 +167,10 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | 设备总线 | MQTT / HTTP 控端侧设备 —— **在数据面那个仓**（[`Agent-Ops-Edge-Hub`](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub)），不在本仓库 |
 | 多 Agent 同群 | 多个机器人同处一群、`@` 谁谁干活、互不串台 —— **形态成立**（已在同一群里用过） |
 
-**关于「物理世界」这一半**：端侧设备（C3 小电视、P4 触控面板、具身小车）已经接在同一条设备总线上，
+> 📊 **上下文回显：AO 控制面的通用能力，不是某个 Agent 的格式**
+> 真实数值（本轮 used / 上下文窗口）由具体 harness / 接入的 Agent 按自己的环境上报，**开关与默认模板由 AO 统一管**；默认就是 `📊 上下文 x% (m/n)`。文案可以按你的平台/口味自定义 —— `⚡ 活力值 x%`、`🧠 记忆装载 x%`，甚至 DSH 大肥鱼写成 `🐟 鱼力值 x%` 都行：模板只在 `app/core/context_footer.py` 一处（不提供 `.env` 配置项），想换风格让你的 Agent 改那一处即可。企微实测有一个观感差异：带上下文回显时气泡下方不会显示平台自带的「内容由AI生成」提示，用 `CC_SHOW_USAGE=0` 关掉回显后该提示会出现（其他平台不一定一样）。
+
+**关于「物理世界」这一半**：端侧设备（**能联网** + **可编程**即可接入，可参考 P4 面板 / C3 小电视）已经接在同一条设备总线上，
 它们**本身就是群成员、可以被 `@`**。接法与实测数据在数据面那个仓的
 [企微接入教程](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub/blob/main/ai-agent-wecom/README.md) 里 ——
 那是**架构思路**，不是另一份接入流程。**MQTT 数据层底座已经公开**（[`Agent-Ops-Edge-Hub`](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub)）；

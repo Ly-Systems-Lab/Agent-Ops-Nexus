@@ -40,6 +40,7 @@ import uuid
 from datetime import datetime
 
 from common import LOGDIR, PROGRESS_RAW_CAP, ROOT, log, read_version
+from core import context_footer
 from core import hermes_runner as _hr
 from core.harness_caps import HarnessCaps
 from core.runner import _clip, _kill_tree, _short_path
@@ -220,8 +221,9 @@ def result_from_run(acc, returncode, timed_out, stopped, dur):
         "is_error": None,
         "subtype": None,
         "denials": [],
-        # 逐字契约（教程 §6.7）：Hermes 的 result.tokens 是**本轮累计**，也没有
-        # contextWindow —— 不许拿累计值冒充上下文占用；宁可不显示。
+        # Hermes 的 result.tokens 是**本轮累计**，也没有 contextWindow ——
+        # 不许拿累计值冒充上下文占用；宁可不显示（CLI 路径固定无 context_usage）。
+        "context_usage": None,
         "usage_footer": "",
         "timed_out": bool(timed_out),
         # 只有"没拿到终态结果"时才算被停止；结果已经读到了说明这一轮跑完了
@@ -537,19 +539,11 @@ def acp_tool_fields(tool_call):
 
 
 def usage_footer_from(used, size):
-    """教程 §6.7 逐字契约：`📊 上下文 {pct}% ({used}/{win})`（分母来自 ACP usage_update.size）。"""
-    try:
-        used, size = int(used or 0), int(size or 0)
-    except (TypeError, ValueError):
-        return ""
-    if used <= 0 or size <= 0:
-        return ""
-    pct = used * 100.0 / size
+    """兼容旧入口：委托给 AO 通用上下文回显渲染（默认文案见 core/context_footer.py）。
 
-    def k(n):
-        return f"{n / 1_000_000:.1f}M" if n >= 1_000_000 else f"{n / 1000:.1f}k"
-
-    return f"\n\n> 📊 上下文 {pct:.1f}% ({k(used)}/{k(size)})"
+    Hermes 自己只上报 ACP `usage_update` 的 `used / size`，文案由 AO 内核统一渲染。
+    """
+    return context_footer.render_footer(used, size)
 
 
 class _AcpRun:
@@ -1027,7 +1021,8 @@ class _AcpRun:
     def _fail_plain(self, text, subtype, dur):
         log.info("[hermes-acp] 失败：%s (%s)", text, subtype)
         return {"ok": False, "text": text, "session_id": self.session_id or None,
-                "is_error": True, "subtype": subtype, "denials": [], "usage_footer": "",
+                "is_error": True, "subtype": subtype, "denials": [],
+                "context_usage": None, "usage_footer": "",
                 "timed_out": False, "stopped": False,
                 "rc": (self.proc.poll() if self.proc else None), "duration": round(dur, 1),
                 "tools": 0, "events": 0, "init_session_id": self.session_id or None,
@@ -1056,7 +1051,10 @@ class _AcpRun:
         res = {
             "ok": False, "text": text, "session_id": self.session_id or None,
             "is_error": None, "subtype": None, "denials": [],
-            "usage_footer": usage_footer_from(*usage) if usage else "",
+            # 只上报真实数值；默认文案与 CC_SHOW_USAGE 开关由 AO 内核统一管。
+            "context_usage": context_footer.normalize_usage(
+                {"used": usage[0], "size": usage[1]}) if usage else None,
+            "usage_footer": "",
             "timed_out": bool(timed_out),
             "stopped": bool(self.runner._stopped and not timed_out and stop_reason == "cancelled"),
             "rc": rc, "duration": dur, "tools": tools, "events": events,
@@ -1158,6 +1156,7 @@ class HermesRunner:
         self.timeout = float(timeout or 600)
         self.max_turns = int(max_turns or 0)
         self.ignore_rules = bool(ignore_rules)
+        # 兼容旧构造调用保留；开关已收归 AO 内核（CC_SHOW_USAGE，见 core/context_footer.py）。
         self.show_usage = bool(show_usage)
         self.profiles = None
         self.kill_status = "idle"
