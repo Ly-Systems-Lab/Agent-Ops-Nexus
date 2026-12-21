@@ -8,6 +8,9 @@
 - `docs/claude-code-wecom-guide.md` —— 对外说明书（人 + Agent 双读者），**公开仓里有**。
 - 开发侧的台账与交接在 `notes/`（`HANDOFF.md` = 压缩上下文后的起点，`DECISIONS-*.md` = 深度记录）
   —— **不随公开仓发布**，只在私有开发侧存在。克隆公开仓时这两份是没有的。
+- 外置记忆（RAGBox）：**独立项目、不绑定 AO**（可脱离 AO 单独使用）；Claude Code 经用户级
+  Skill `~/.claude/skills/ragbox/` 调用只读 `locate` / `chunk`，AO 侧无需改源码。接入说明与验收
+  在 RAGBox 的 `skill/AO_INTEGRATION.md`。
 
 ## 红线
 

@@ -158,6 +158,7 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | 长回答 | 先整条发；只有被平台 `40058` 拒了才切片（每片等回执，失败会明说哪段没送到） |
 | **图片** | 发图片给它 → 解出直链、落盘 → 提示模型用**你自己的读图工具**打开（Claude Code 里是 `Read`）。**能不能"看见"取决于所接模型是否支持图像输入**：图存在系统临时目录，下一轮说"刚才那张图"还在。⚠️ 企微的图是**加密**的（AES-256-CBC、**填充块 32 字节**），解密需要 `pycryptodome`。⚠️ **一条消息只有一种类型**：图文不能同一条（平台判「形式不符」），说明要另发一条；**文件消息入站不支持**，会明确回「目前支持文本和图片消息」，但**出站**推文件是通的（走官方 CLI） |
 | **上下文余量**<br>（AO 通用回显） | 每条回复尾部默认 `📊 上下文 x% (m/n)`（**默认开启**；`CC_SHOW_USAGE=0` 只关回复尾部回显，`/status` 仍显示）。**这是控制面的通用契约，不绑定具体 Agent / 平台**：harness 只上报真实数值（used / 窗口），渲染、默认文案、开关统一由 AO 管 —— 换 Agent 或接自研 IM 都不会自造格式。**文案可自定义**：默认模板集中在 `app/core/context_footer.py` 一处，也可让接入的 Agent 按环境改写（示例见下方） |
+| 🧠 **外置记忆（可选）** | 接入独立的 **[RAGBox](https://github.com/Ly-Systems-Lab/HITL-RAG-Framework)**（HITL RAG Framework）外置记忆库（可脱离 AO 单独使用，不绑定本仓）：作为 Claude Code 时经用户级 Skill、作为比特时经只读工具调用 `locate` / `chunk`，只返回文件、标题、短摘录与 `trace_id`，不生成答案；检索层级按 RAGBox 自己的配置自动选择（普通检索 / 挑选 / 重排，缺模型自动降级），过程透明可追溯。**AO 侧无需改源码**；不接也照常工作 |
 | **真进度** | 气泡显示「正在跑（12s · 第 3 步）+ 当前工具」；**变化才推**，附 60s 兜底心跳 |
 | **模板卡片** | `/status` = 刷新 / 清空 / 停止。⚠️ 按钮文字**只有 2 个字的余量**：4 个字会被截成「清...」 |
 | **审批卡片** | `Bash`/`Write`/`Edit` 先发「允许 / 拒绝」，点了才执行；只读直放。**仅全自动档位下有效**；开启后群聊 + 私聊都挂卡，**免不免卡按发消息的人**（`CC_APPROVAL_AUTO_USERS`） |
@@ -470,6 +471,7 @@ Agent 发出去的一条消息，同事看到的是你还是机器人，取决�
 | 让**另一个 AI Agent** 照着实现 | [`docs/`](docs/claude-code-wecom-guide.md) §8（自包含契约，可整段丢给它） |
 | **换一个聊天平台**（飞书 / 钉钉 / Slack） | [`platforms/`](platforms/README.md)：同一套约定，四个平台各答一遍 |
 | **把官方 CLI 接进来当执行面**（钉钉 `dws` / 飞书 `lark-cli`） | [`interop/`](interop/README.md)：四个平台的差异 + 接入六步 + 验收判据 |
+| **给 Agent 加一份透明可核的外置记忆**（[RAGBox](https://github.com/Ly-Systems-Lab/HITL-RAG-Framework)，独立项目） | 在 RAGBox 侧安装用户级 Skill（`~/.claude/skills/ragbox/`）并允许宿主执行 Bash；AO 侧无需改源码。接入说明与验收见 RAGBox 仓库的 Skill 文档 |
 | **在它上面改出自己的版本，之后怎么跟进上游** | [`docs/UPGRADING.md`](docs/UPGRADING.md)：哈希树对比 → 只看删除行 → 整份替换 vs 定点合并 → 验证 → 回归 |
 | **这套「锚点 + 增量」的分发模型本身**（为什么、证据、我们对下游的义务） | [`docs/anchor-and-delta.md`](docs/anchor-and-delta.md) |
 | **验收清单** / 发布前红线 | [`docs/`](docs/claude-code-wecom-guide.md) §9 / §10 |
