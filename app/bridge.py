@@ -181,7 +181,31 @@ class _BridgeCommon(CoreMixin):
         self._remote_in = {}       # B 端：task_id -> (chatid, chat_type)
         self._remote_stop_req = set()
         self._remote_lock = threading.Lock()
-        self._peer_info = {}       # dev -> {version, harness, approval, last}
+        self._peer_info = {}       # endpoint -> {device, agent, version, harness, approval, contract_ok, probe_ok, last}
+        # v2.4.0：本端端点 id（`device/agent`），由 `attach_bus()` 按 `BusClient.endpoint` 回填。
+        self.endpoint = ""
+        self._remote_child = {}    # 远端子任务 task_id -> child_id（合同子任务撤销用）
+        # v2.4.0 空白区（跨端点协同）
+        self._runs = {}            # run_id -> 当前执行上下文（chat/任务/合同判据）
+        self._runs_lock = threading.Lock()
+        self._collab_cards = {}    # collab_id -> 草稿/等待中的协同记录
+        self._collab_lock = threading.Lock()
+        self._pending_custom = {}  # (chatid, chat_type) -> collab_id（等用户输入自定义意见）
+        self._collab_wait = {}     # child_id -> 在途远端子任务等待记录
+        self._collab_wait_lock = threading.Lock()
+        self._probe_out = {}       # probe_id -> 等待中的探测记录
+        self._probe_lock = threading.Lock()
+        self._probes_active = set()  # 本端正在跑的只读探测
+        self._task_remote_evals = {}  # parent task_id -> [{id, verdict, detail, evidence_ref, endpoint}, ...]
+        # 协同卡/等待相关上限（可用配置覆盖）
+        try:
+            self.collab_card_ttl = float(cfg("CC_COLLAB_CARD_TTL_SEC") or 180)
+        except (TypeError, ValueError):
+            self.collab_card_ttl = 180.0
+        try:
+            self.collab_timeout = float(cfg("CC_REMOTE_TIMEOUT_SEC") or 660)
+        except (TypeError, ValueError):
+            self.collab_timeout = 660.0
         self._control_inbox = None
         self._control_dead = False     # 建不出目录时置位，别让看门狗每 20 秒重撞一次
         # 证据库（v2.0.0）。**懒打开**：没配置控制目录（老单测 / 特殊实例）就不建，
@@ -1136,24 +1160,33 @@ def main():
         bridge.stop_bot()
         return 0 if ok else 1
 
-    # 跨设备总线（v2.2.0 M0）。**默认关**：CC_BUS=0 时这一段一个字都不执行，
-    # 也不 import paho —— 与 v2.1.2 的行完全一致。
+    # 跨设备总线（v2.4.0）：端点 = device/agent（agent 默认 = harness 名）。
+    # **默认关**：CC_BUS=0 时这一段一个字都不执行，也不 import paho —— 与 v2.1.2 的行完全一致。
     # ⚠️ 放在 `--send-test` 的早退之后：探针命令不该顺带连 broker。
     bus = None
     if cfg_bool("CC_BUS", False):
         from core.task_bus import BusClient, config_problem
         bus_peers = [x.strip() for x in (cfg("CC_BUS_PEERS") or "").split(",")
                      if x.strip()]
+        _dev = (cfg("CC_DEVICE_ID") or "").strip()
+        _agent_name = (cfg("CC_AGENT_NAME") or harness or "").strip()
+        _endpoint = ("%s/%s" % (_dev, _agent_name)) if (_dev and _agent_name) else ""
         bus_problem = config_problem(
-            cfg("CC_DEVICE_ID"), cfg("CC_BUS_HOST"), bus_peers,
+            _endpoint, cfg("CC_BUS_HOST"), bus_peers,
             cfg_int("CC_BUS_PORT", 8883),
             ca=cfg("CC_BUS_CA"), cert=cfg("CC_BUS_CERT"),
             keyfile=cfg("CC_BUS_KEYFILE"))
         if bus_problem:
             log.error("[bus] %s —— 拒绝启动（CC_BUS=1）", bus_problem)
             return 2
+        try:
+            _caps0 = bridge._caps(cc_cwd)
+            _contract_ok = bool(getattr(_caps0, "contract_ok", False))
+            _probe_ok = bool(getattr(_caps0, "probe_ok", False))
+        except Exception:                            # noqa: BLE001
+            _contract_ok, _probe_ok = False, False
         bus = BusClient(
-            device_id=cfg("CC_DEVICE_ID"), peers=bus_peers,
+            endpoint=_endpoint, peers=bus_peers,
             host=cfg("CC_BUS_HOST"), port=cfg_int("CC_BUS_PORT", 8883),
             user=cfg("CC_BUS_USER"), password=cfg("CC_BUS_PASS"),
             ca=cfg("CC_BUS_CA"), cert=cfg("CC_BUS_CERT"),
@@ -1164,7 +1197,8 @@ def main():
             dedupe_sec=cfg_int("CC_BUS_DEDUPE_SEC", 600),
             on_envelope=bridge.on_bus_envelope,
             version=read_version(), harness=harness,
-            approval=cfg_bool("CC_APPROVAL", False))
+            approval=cfg_bool("CC_APPROVAL", False),
+            contract_ok=_contract_ok, probe_ok=_probe_ok)
         # 先挂上再启动：`on_connect` 会立刻发 hello，回 hello 时要用到 `self.bus`。
         bridge.attach_bus(bus)
         try:

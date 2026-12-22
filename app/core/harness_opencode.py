@@ -57,11 +57,14 @@ READONLY_RULES = [
 
 
 def rules_for(mode, approval_on):
-    """按会话档位选规则；没开审批就不弹卡（与 CC_APPROVAL=0 的语义一致）。"""
-    if not approval_on or mode == "auto":
-        return ALLOW_RULES
+    """按会话档位选规则；没开审批就不弹卡（与 CC_APPROVAL=0 的语义一致）。
+
+    v2.4.0：`readonly` 是**强制只读**（探测/只读档），即使没开审批也必须生效。
+    """
     if mode == "readonly":
         return READONLY_RULES
+    if not approval_on or mode == "auto":
+        return ALLOW_RULES
     return NARROW_RULES
 
 
@@ -438,6 +441,7 @@ class OpencodeRunner:
         return HarnessCaps(
             name="opencode", approval_gate=True, token_gate=False,
             action_log=False, stream_events=True, interrupt=True, resume=True,
+            probe_ok=True,
             why_token="OpenCode 没有执行端令牌拦截点（合同模式不可用）",
             why_action_log="v2.1.0 适配器未提供逐动作证据流（合同模式未开放）")
 

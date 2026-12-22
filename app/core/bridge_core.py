@@ -18,8 +18,9 @@ from datetime import datetime
 
 from common import (APPROVAL_POLL_SEC, PROGRESS_HEARTBEAT_SEC, cfg, cfg_bool,
                     cfg_int, knob, log)
-from core import (audit, audit_llm, children as children_mod, context_footer,
-                  criteria, modes, scope_token, task_flow)
+from core import (audit, audit_llm, children as children_mod, collab,
+                  context_footer, criteria, control as control_mod, modes,
+                  scope_token, task_flow)
 from core.ledger import (LIGHT_TEXT_CLIP, Ledger, LedgerError, iso,
                          new_task_id)
 from core.model_store import valid_model_name
@@ -346,6 +347,7 @@ class CoreMixin:
     def attach_bus(self, bus):
         """挂上总线客户端。"""
         self.bus = bus
+        self.endpoint = getattr(bus, "endpoint", "") or ""
 
     def on_bus_envelope(self, env):
         """总线 worker 线程里的入口。**别在这里做重活**：业务一律另起短线程。
@@ -361,15 +363,18 @@ class CoreMixin:
             b = env.get("body") or {}
             # `ack` 必须打出来：每 30 秒会同时收到"对方心跳（False）"和
             # "对方对我方心跳的回执（True）"两行，不打 ack 会看起来像双实例。
-            log.info("[bus] hello from %s version=%s harness=%s approval=%s ack=%s",
+            log.info("[bus] hello from %s version=%s harness=%s approval=%s "
+                     "probe_ok=%s contract_ok=%s ack=%s",
                      frm, b.get("version") or "?", b.get("harness") or "?",
-                     b.get("approval"), b.get("ack"))
+                     b.get("approval"), b.get("probe_ok"),
+                     b.get("contract_ok"), b.get("ack"))
             self._peer_seen(frm, b)
             if not b.get("ack") and self.bus is not None:
                 # 只回一次 ack，别让两端互相回 hello 形成回环。
                 self.bus.publish(frm, "hello", body=self.bus.hello_body(ack=True))
             return
-        if t in ("request", "accept", "progress", "result", "error", "stop"):
+        if t in ("request", "accept", "started", "progress", "result",
+                 "error", "stop", "probe", "probe_result"):
             threading.Thread(target=self._remote_dispatch, args=(env,),
                              daemon=True, name="bus-%s" % t).start()
             return
@@ -377,7 +382,7 @@ class CoreMixin:
                  t, frm, env.get("task_id") or "-")
 
 
-    # -- 跨设备任务（v2.2.0 M1）--
+    # -- 跨设备任务（v2.2.0 M1 / v2.4.0 跨端点）--
 
     def _peer_seen(self, dev, body):
         """记一下对端最近一次 hello（`/devices` 用）。"""
@@ -385,9 +390,13 @@ class CoreMixin:
             return
         with self._remote_lock:
             self._peer_info[dev] = {
+                "device": body.get("device") or str(dev).split("/")[0],
+                "agent": body.get("agent") or str(dev).split("/")[-1],
                 "version": body.get("version") or "?",
                 "harness": body.get("harness") or "?",
                 "approval": bool(body.get("approval")),
+                "contract_ok": bool(body.get("contract_ok")),
+                "probe_ok": bool(body.get("probe_ok")),
                 "last": time.time(),
             }
 
@@ -396,16 +405,36 @@ class CoreMixin:
         try:
             if t == "request":
                 self._remote_on_request(env)
+            elif t == "probe":
+                self._peer_on_probe(env)
+            elif t == "probe_result":
+                self._on_probe_result(env)
             elif t == "stop":
                 self._remote_on_stop(env)
-            elif t == "accept":
-                self._remote_on_accept(env)
-            elif t == "progress":
-                self._remote_on_progress(env)
-            elif t == "result":
-                self._remote_on_result(env)
-            elif t == "error":
-                self._remote_on_error(env)
+            elif t in ("accept", "started", "progress", "result", "error"):
+                tid = env.get("task_id") or ""
+                rec = self._collab_wait_rec(tid)
+                if rec is not None:
+                    if t == "accept":
+                        self._collab_on_accept(env, rec)
+                    elif t == "started":
+                        self._collab_on_started(env, rec)
+                    elif t == "progress":
+                        pass                      # v1 无气泡；进度不落账（保持信封短）
+                    elif t == "result":
+                        self._collab_on_result(env, rec)
+                    else:
+                        self._collab_on_error(env, rec)
+                    return
+                if t == "accept":
+                    self._remote_on_accept(env)
+                elif t == "progress":
+                    self._remote_on_progress(env)
+                elif t == "result":
+                    self._remote_on_result(env)
+                elif t == "error":
+                    self._remote_on_error(env)
+                # `started` 只有协同等待用得到；旧的 `/to` 忽略即可
         except Exception as e:                     # noqa: BLE001
             log.exception("[bus] 处理 %s 失败：%s", t, e)
 
@@ -432,13 +461,13 @@ class CoreMixin:
         """返回**要立刻回给用户的错误文案**；成功派发返回空串。"""
         parts = (arg or "").strip().split(None, 1)
         if len(parts) < 2 or not parts[1].strip():
-            return "用法：`/to <设备> <内容>`（设备列表见 `/devices`）"
-        dev, text = parts[0].strip().lower(), parts[1].strip()
+            return "用法：`/to <端点> <内容>`（端点列表见 `/devices`，如 `pi/opencode`）"
+        dev, text = parts[0].strip(), parts[1].strip()
         if self.bus is None:
             return "⚠️ 总线未启用（`CC_BUS=0`），无法派活。"
-        peers = [str(p).strip().lower() for p in (getattr(self.bus, "peers", []) or [])]
+        peers = [str(p).strip() for p in (getattr(self.bus, "peers", []) or [])]
         if dev not in peers:
-            return ("⚠️ 未知设备 `%s`。当前可派：%s"
+            return ("⚠️ 未知端点 `%s`。当前可派：%s"
                     % (dev, "、".join(peers) or "（没有配置 CC_BUS_PEERS）"))
 
         slot = (chatid, chat_type)
@@ -664,6 +693,9 @@ class CoreMixin:
                 return
 
         ch, ct = "remote:%s" % frm, 9
+        kind = str(body.get("kind") or "task")
+        child_id = str(body.get("child_id") or tid)
+        contract = body.get("contract") if isinstance(body.get("contract"), dict) else None
         with self._job_lock:
             busy = ((ch, ct) in self._current
                     or len(self._current) >= self.max_concurrent)
@@ -682,9 +714,15 @@ class CoreMixin:
                "remote": {"task_id": tid, "from": frm,
                           "conv": body.get("conv") or "",
                           "approval_target": (self.remote_approval_target or "").strip(),
-                          "started": time.time()}}
+                          "started": time.time(), "kind": kind,
+                          "child_id": child_id,
+                          "parent_task_id": str(body.get("parent_task_id") or ""),
+                          "contract": contract}}
         with self._remote_lock:
             self._remote_in[tid] = (ch, ct)
+            if not hasattr(self, "_remote_child"):
+                self._remote_child = {}
+            self._remote_child[tid] = child_id
         try:
             self._q.put_nowait(job)
         except queue.Full:
@@ -693,20 +731,32 @@ class CoreMixin:
                 self._runners.pop((ch, ct), None)
             with self._remote_lock:
                 self._remote_in.pop(tid, None)
+                self._remote_child.pop(tid, None)
             self._remote_refuse(frm, tid, "执行端队列已满")
             return
-        self.bus.publish(frm, "accept", task_id=tid, body={"ok": True})
-        log.info("[bus] 接受远程任务 %s from=%s：%s", tid, frm, text[:60])
+        self.bus.publish(frm, "accept", task_id=tid,
+                         body={"ok": True, "child_id": child_id})
+        log.info("[bus] 接受远程任务 %s from=%s kind=%s child=%s：%s",
+                 tid, frm, kind, child_id, text[:60])
 
     def _remote_on_stop(self, env):
         tid = env.get("task_id") or ""
         with self._remote_lock:
             loc = self._remote_in.get(tid)
+            child_id = getattr(self, "_remote_child", {}).get(tid) or ""
             if loc:
                 self._remote_stop_req.add(tid)
         if not loc:
             log.info("[bus] 收到 stop，但任务已结束或不存在：%s", tid)
             return
+        if child_id:
+            base = self._root_dir()
+            if base:
+                try:
+                    scope_token.revoke_task(base, child_id)
+                    log.info("[token] 对端 stop 吊销子任务令牌 %s", child_id)
+                except Exception as e:             # noqa: BLE001
+                    log.error("[token] 对端 stop 吊销失败 %s：%s", child_id, e)
         killed, status = self._kill_job(*loc)
         # 进程杀掉之后**必须**把同一个任务的待审批卡一并收口：否则进程已死、卡还
         # "有效"，点「允许」会写进一条真的 allow（本地 2026-11-07 踩过，远程这条
@@ -724,6 +774,935 @@ class CoreMixin:
         with self._remote_lock:
             self._remote_in.pop(tid, None)
             self._remote_stop_req.discard(tid)
+            getattr(self, "_remote_child", {}).pop(tid, None)
+
+
+    # ============================================================
+    # v2.4.0 · 跨端点协同「空白区」
+    #   Agent 只读探测 / 协同草案 / 强制选择卡 / 派发 / 对端接受与开工 /
+    #   结果收口。**只管这段空白区**；两端执行都是日常任务，各按自己窗口 /mode。
+    # ============================================================
+
+    def _agentctl_path(self):
+        root = self._root_dir() or os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.abspath(__file__))))
+        return os.path.join(root, "tools", "agentctl.py")
+
+    # ---- run_id 绑定（防跨会话冒用）----
+
+    def _register_run(self, info):
+        if not hasattr(self, "_runs"):
+            self._runs = {}
+        if not hasattr(self, "_runs_lock"):
+            self._runs_lock = threading.Lock()
+        rid = "run-" + uuid.uuid4().hex[:12]
+        row = dict(info or {})
+        row["run_id"] = rid
+        row["started"] = time.time()
+        with self._runs_lock:
+            self._runs[rid] = row
+        return rid
+
+    def _lookup_run(self, run_id):
+        if not hasattr(self, "_runs_lock"):
+            return None
+        with self._runs_lock:
+            row = self._runs.get(str(run_id or "").strip())
+            return dict(row) if row else None
+
+    def _resolve_agent_run(self, args):
+        """CLI 传的 run_id → 当前运行；没有时按 cwd **唯一**匹配兜底。
+
+        为什么需要兜底：OpenCode 是常驻 server，桥的 per-run extra_env 到不了它
+        的 Bash 工具子进程（CC_RUN_ID 不可见）。此时 CLI 从 os.getcwd() 报 cwd，
+        桥只在这条 cwd **恰好只有一个**在跑的 run 时认领；0 个或多个都拒绝。
+        """
+        rid = str((args or {}).get("run_id") or "").strip()
+        row = self._lookup_run(rid) if rid else None
+        if row is not None:
+            return row
+        cwd = str((args or {}).get("cwd") or "").strip()
+        if not cwd or not hasattr(self, "_runs_lock"):
+            return None
+        try:
+            want = os.path.normcase(os.path.realpath(cwd))
+        except OSError:
+            want = os.path.normcase(cwd)
+        with self._runs_lock:
+            matches = []
+            for r in self._runs.values():
+                rcwd = str(r.get("cwd") or "")
+                if not rcwd:
+                    continue
+                try:
+                    got = os.path.normcase(os.path.realpath(rcwd))
+                except OSError:
+                    got = os.path.normcase(rcwd)
+                if got == want:
+                    matches.append(dict(r))
+        return matches[0] if len(matches) == 1 else None
+
+    def _drop_run(self, run_id):
+        if not run_id:
+            return
+        if hasattr(self, "_runs_lock"):
+            with self._runs_lock:
+                self._runs.pop(str(run_id), None)
+        self._cancel_collabs_for_run(str(run_id), "run_ended")
+
+    def _cancel_collabs_for_run(self, run_id, reason="run_ended"):
+        """父任务结束/被停：收口挂在这轮下的协同卡与在途远端子任务。"""
+        if not hasattr(self, "_collab_lock"):
+            return
+        cards = []
+        with self._collab_lock:
+            for cid, rec in self._collab_cards.items():
+                if rec.get("run_id") == run_id and not rec.get("resolved"):
+                    cards.append(cid)
+        for cid in cards:
+            self._collab_resolve(cid, "reject", reason=reason)
+        waits = []
+        with self._collab_wait_lock:
+            for tid, rec in self._collab_wait.items():
+                if rec.get("run_id") == run_id and not rec.get("done"):
+                    waits.append((tid, rec.get("endpoint") or ""))
+        for tid, ep in waits:
+            if self.bus is not None and ep:
+                try:
+                    self.bus.publish(ep, "stop", task_id=tid,
+                                     body={"reason": "user"})
+                except Exception:                # noqa: BLE001
+                    pass
+            self._collab_set_result(tid, {
+                "ok": False, "kind": "cancel", "stopped": True,
+                "status": "cancelled", "text": "父任务结束，已请求停止远端子任务。",
+                "error": reason})
+
+    # ---- 账本小工具 ----
+
+    def _collab_event(self, parent_id, type_, payload):
+        if not parent_id:
+            return False
+        led = self._ledger_opt()
+        if led is None:
+            return False
+        try:
+            led.add_event(parent_id, type_, payload or {})
+            return True
+        except Exception as e:                     # noqa: BLE001
+            log.error("[collab] 账本事件写不进去 %s/%s：%s", type_, parent_id, e)
+            return False
+
+    def _collab_require_ledger(self):
+        return self._ledger_opt() is not None
+
+    # ---- 端点列表 / 在线判定 ----
+
+    def _peer_snapshot(self, endpoint):
+        now = time.time()
+        with self._remote_lock:
+            info = dict(self._peer_info.get(endpoint) or {})
+        if not info:
+            return None
+        info["online"] = (now - float(info.get("last") or 0)) < 90.0
+        info["endpoint"] = endpoint
+        return info
+
+    def _collab_endpoints(self):
+        bus = getattr(self, "bus", None)
+        peers = list(getattr(bus, "peers", []) or []) if bus else []
+        out = []
+        for p in peers:
+            info = self._peer_snapshot(p)
+            row = {"endpoint": p, "online": bool(info and info.get("online")),
+                   "harness": (info or {}).get("harness") or "",
+                   "probe_ok": bool((info or {}).get("probe_ok")),
+                   "contract_ok": bool((info or {}).get("contract_ok")),
+                   "version": (info or {}).get("version") or ""}
+            out.append(row)
+        return out
+
+    # ---- 协同卡：发送 / 决定 / 超时 / 自定义 ----
+
+    def _collab_send_card(self, rec):
+        req = rec.get("card_req")
+        if req is None:
+            req = collab.build_card_request(
+                rec["collab_id"], rec["chatid"], rec["chat_type"], rec["userid"],
+                rec["text"], rec["proposed_endpoint"], rec["endpoints"],
+                rec["ttl_sec"])
+            rec["card_req"] = req
+        fn = getattr(self, "plat_collab_card", None)
+        if not callable(fn):
+            # 平台没实现协同卡 ⇒ 明确失败，不退化成无卡自动化（强制卡是空白区的核心）
+            return {"sent": False, "errmsg": "平台未实现协同选择卡"}
+        try:
+            card = fn(req)
+            # 企微等窄卡片平台：先发一条 Markdown 详情（完整草案 + 端点列表），
+            # 卡片本身只放短行；其它平台没实现这个方法就不发。
+            intro_fn = getattr(self, "plat_collab_intro", None)
+            if callable(intro_fn):
+                try:
+                    intro = intro_fn(req)
+                    if intro:
+                        self.plat_send_text(rec["chatid"], rec["chat_type"], intro)
+                except Exception as e:             # noqa: BLE001
+                    log.warning("[collab] 发送协同草案详情失败：%s", e)
+            r = self.plat_send_card(rec["chatid"], rec["chat_type"], card, wait=True)
+        except Exception as e:                     # noqa: BLE001
+            return {"sent": False, "errmsg": "%s: %s" % (type(e).__name__, e)}
+        if r.get("token"):
+            rec["card_token"] = r["token"]
+        return r
+
+    def _collab_push_card_update(self, rec, choice, reply_token=""):
+        # 企微必须在点击事件后 5 秒内用**这次点击的 req_id**更新卡片；
+        # 发送响应里的 token 不是点击 req_id，不能拿来更新协同卡。
+        # ⚠️ 方法名**不能**叫 `_collab_update_card`：企微渲染器
+        # `WeComRenderMixin._collab_update_card(req_id, req, choice, userid)`
+        # 有同名方法，而 MRO 里 `CoreMixin` 排在最前 ⇒ 会把渲染器方法遮蔽，
+        # `plat_collab_update_card` 调自己的 `self._collab_update_card(...)`
+        # 时撞进内核这个签名（2026-12-23 真机日志：takes 3 to 4 but 5 given）。
+        tok = (reply_token or rec.get("card_token") or "")
+        fn = getattr(self, "plat_collab_update_card", None)
+        if not callable(fn):
+            return False
+        if not tok:
+            return False
+        try:
+            ok = bool(fn(tok, rec.get("card_req") or {}, choice,
+                         rec.get("decided_by") or rec.get("userid") or ""))
+        except Exception as e:                     # noqa: BLE001
+            log.warning("[collab] 更新协同卡失败 %s：%s", rec.get("collab_id"), e)
+            return False
+        if not ok:
+            log.warning("[collab] 更新协同卡未成功 %s", rec.get("collab_id"))
+        return ok
+
+    def _collab_expire(self, collab_id):
+        self._collab_resolve(collab_id, "timeout", reason="等待选择超时")
+
+    def _collab_resolve(self, collab_id, kind, endpoint="", text="", userid="",
+                        reason=""):
+        """写入决定并唤醒等待者。幂等；已决定/已过期的卡不再改写。"""
+        cid = str(collab_id or "")
+        with self._collab_lock:
+            rec = self._collab_cards.get(cid)
+            if rec is None or rec.get("resolved"):
+                return False
+            rec["resolved"] = True
+            rec["decision"] = {
+                "kind": kind, "endpoint": endpoint, "text": text,
+                "userid": userid, "reason": reason, "at": time.time()}
+            if userid:
+                rec["decided_by"] = userid
+            ev = rec.get("event")
+            timer = rec.get("timer")
+            slot = (rec.get("chatid"), rec.get("chat_type"))
+            if self._pending_custom.get(slot) == cid:
+                self._pending_custom.pop(slot, None)
+            for k, v in list(self._pending_custom.items()):
+                if v == cid:
+                    self._pending_custom.pop(k, None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:                      # noqa: BLE001
+                pass
+        self._collab_event(rec.get("parent_id"), "collab_decision", {
+            "collab_id": cid, "kind": kind, "endpoint": endpoint,
+            "userid": userid, "reason": reason,
+            "custom_text": collab.clip(text, 200) if kind == "custom" else ""})
+        if ev is not None:
+            ev.set()
+        log.info("[collab] 决定 %s kind=%s endpoint=%s by=%s",
+                 cid, kind, endpoint or "-", userid or "-")
+        return True
+
+    def _on_collab_card_action(self, key, userid, chatid, chat_type,
+                               collab_id, reply_token=""):
+        kind, idx = collab.parse_card_key(key)
+        if kind is None:
+            return
+        with self._collab_lock:
+            rec = dict(self._collab_cards.get(str(collab_id)) or {})
+        if not rec:
+            self.plat_send_text(chatid, chat_type,
+                                "⌛ 这张协同卡已失效（找不到对应草案）。")
+            return
+        if rec.get("resolved"):
+            log.info("[collab] 协同卡 %s 已处理过，忽略重复点击", collab_id)
+            return
+        if rec.get("userid") and userid and userid != rec.get("userid"):
+            log.warning("[collab] 协同卡被非发起人点击（%s != %s），忽略",
+                        userid, rec.get("userid"))
+            return
+        slot = (rec.get("chatid"), rec.get("chat_type"))
+        if kind == "ep":
+            eps = rec.get("endpoints") or []
+            if idx is None or idx < 0 or idx >= len(eps):
+                return
+            chosen = str((eps[idx] or {}).get("endpoint") or "")
+            if not chosen:
+                return
+            self._collab_resolve(collab_id, "endpoint", endpoint=chosen,
+                                 userid=userid)
+            if not self._collab_push_card_update(
+                    rec, {"kind": "endpoint", "endpoint": chosen}, reply_token):
+                self.plat_send_text(
+                    chatid, chat_type,
+                    "✅ 已选择 %s（本次协同已授权，仅本次）。" % chosen)
+            return
+        if kind == "reject":
+            self._collab_resolve(collab_id, "reject", userid=userid,
+                                 reason="用户选择拒绝")
+            if not self._collab_push_card_update(rec, {"kind": "reject"}, reply_token):
+                self.plat_send_text(chatid, chat_type,
+                                    "🚫 已拒绝本次协同，没有派发任何远端任务。")
+            return
+        if kind == "custom":
+            # A 方案：把用户的下一段文本回给 Agent，不算授权；等待期间占住这个会话。
+            with self._collab_lock:
+                cur = self._collab_cards.get(str(collab_id))
+                if cur is None or cur.get("resolved"):
+                    return
+                cur["waiting_custom"] = True
+                self._pending_custom[slot] = cur["collab_id"]
+            self._collab_push_card_update(rec, {"kind": "custom_wait"}, reply_token)
+            try:
+                self.plat_send_text(chatid, chat_type,
+                                    "✏️ 请直接回复你的想法（会原样回给 Agent 调整草案；"
+                                    "这不是授权，任何远端任务都不会派发）。")
+            except Exception:                      # noqa: BLE001
+                pass
+            return
+
+    def _consume_custom_reply(self, chatid, chat_type, userid, text):
+        """用户在「自定义」等待期发了文本 ⇒ 回给 Agent；返回 True 表示已消费。"""
+        slot = (chatid, chat_type)
+        with self._collab_lock:
+            cid = self._pending_custom.get(slot)
+            rec = dict(self._collab_cards.get(cid) or {}) if cid else {}
+        if not cid:
+            return False
+        if rec.get("userid") and userid and userid != rec.get("userid"):
+            return False
+        self._collab_resolve(cid, "custom", text=str(text or "").strip(),
+                             userid=userid, reason="用户自定义")
+        with self._collab_lock:
+            cur = self._collab_cards.get(cid)
+            if cur is not None:
+                cur["decided_by"] = userid
+        rec2 = dict(rec)
+        rec2["decided_by"] = userid
+        self._collab_push_card_update(rec2, {"kind": "custom",
+                                             "text": collab.clip(text, 120)})
+        return True
+
+    # ---- 探测（只读）----
+
+    def _control_agent_endpoints(self, args, by):
+        eps = self._collab_endpoints()
+        if not eps:
+            return True, "没有配置总线端点（CC_BUS_PEERS 为空或总线未启用）。", None, {
+                "endpoints": []}
+        lines = ["**在线端点**（设备/agent）："]
+        for e in eps:
+            state = "在线" if e["online"] else "离线"
+            flags = [state]
+            if e.get("harness"):
+                flags.append(e["harness"])
+            if e.get("probe_ok"):
+                flags.append("可探测")
+            if e.get("contract_ok"):
+                flags.append("合同可")
+            lines.append("- `%s`（%s）" % (e["endpoint"], " · ".join(flags)))
+        return True, "\n".join(lines), None, {"endpoints": eps}
+
+    def _control_agent_probe(self, args, by):
+        args = args or {}
+        req_id = str(args.get("req_id") or "")
+        try:
+            control_mod._safe_req_id(req_id)
+        except Exception as e:                     # noqa: BLE001
+            return False, "缺少/非法 req_id：%s" % e
+        run = self._resolve_agent_run(args)
+        if run is None:
+            return False, ("找不到当前任务（run_id 无效/已结束；按 cwd 也没能唯一确定）。"
+                           "不能在任务外调用 probe。")
+        ep = str(args.get("endpoint") or "").strip()
+        if not ep:
+            return False, "缺少 endpoint（先调 endpoints 看在线端点）。"
+        _bus = getattr(self, "bus", None)
+        if _bus is None:
+            return False, "总线未启用（CC_BUS=0），无法探测。"
+        if ep not in (getattr(_bus, "peers", []) or []):
+            return False, "未知端点：%s" % ep
+        info = self._peer_snapshot(ep)
+        if not info or not info.get("online"):
+            return False, "端点 %s 不在线（最近 90 秒没有心跳）。" % ep
+        if not info.get("probe_ok"):
+            return False, "端点 %s 没有宣告 probe_ok（不能保证强制只读），拒绝探测。" % ep
+        question = str(args.get("text") or "").strip()
+        if not question:
+            return False, "缺少探测问题 text。"
+        try:
+            timeout_sec = float(args.get("timeout_sec") or 60)
+        except (TypeError, ValueError):
+            timeout_sec = 60.0
+        timeout_sec = max(5.0, min(timeout_sec, 120.0))
+
+        def _post():
+            threading.Thread(target=self._agent_probe_worker,
+                             args=(run, req_id, ep, question, timeout_sec),
+                             daemon=True, name="agent-probe").start()
+
+        return True, "已受理 probe（只读）", _post, {"pending": True,
+                                                       "req_id": req_id}
+
+    def _agent_probe_worker(self, run, req_id, endpoint, question, timeout_sec):
+        pid = "pr-" + uuid.uuid4().hex[:12]
+        rec = {"event": threading.Event(), "result": None,
+               "parent_id": run.get("parent_id") or "",
+               "endpoint": endpoint, "probe_id": pid,
+               "created": time.time()}
+        with self._probe_lock:
+            self._probe_out[pid] = rec
+        self._collab_event(rec["parent_id"], "collab_probe", {
+            "probe_id": pid, "endpoint": endpoint, "direction": "out",
+            "question": collab.clip(question, 200), "timeout_sec": timeout_sec})
+        ok = False
+        try:
+            ok = self.bus.publish(endpoint, "probe", task_id=pid, body={
+                "probe_id": pid, "question": question,
+                "budget": {"timeout_sec": timeout_sec, "max_turns": 4}})
+        except Exception as e:                     # noqa: BLE001
+            log.error("[probe] 发送失败：%s", e)
+        t0 = time.time()
+        if ok:
+            rec["event"].wait(timeout_sec + 2.0)
+        res = rec.get("result")
+        elapsed = round(time.time() - t0, 1)
+        with self._probe_lock:
+            self._probe_out.pop(pid, None)
+        if res is None:
+            out = {"ok": False, "kind": "probe", "endpoint": endpoint,
+                   "status": "timeout",
+                   "error": ("探测超时（%.0f 秒没有结果）" % timeout_sec)
+                   if ok else "发送失败（总线未连接）",
+                   "elapsed": elapsed}
+        else:
+            out = {"ok": not bool(res.get("is_error")) and
+                         not bool(res.get("timed_out")),
+                   "kind": "probe", "endpoint": endpoint,
+                   "text": res.get("text") or "",
+                   "error": ("探测失败" if res.get("is_error") else "")
+                            or ("探测超时" if res.get("timed_out") else ""),
+                   "elapsed": res.get("elapsed", elapsed)}
+            if not out["ok"] and not out.get("error"):
+                out["error"] = "探测失败"
+        self._collab_event(rec["parent_id"], "collab_probe", {
+            "probe_id": pid, "endpoint": endpoint, "direction": "in",
+            "ok": out["ok"], "elapsed": out.get("elapsed"),
+            "timeout": out.get("status") == "timeout"})
+        if self.control_dir:
+            try:
+                control_mod.write_result(self.control_dir, req_id, out)
+            except Exception as e:                 # noqa: BLE001
+                log.error("[probe] 写结果文件失败 %s：%s", req_id, e)
+
+    def _on_probe_result(self, env):
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        pid = str(body.get("probe_id") or tid)
+        with self._probe_lock:
+            rec = self._probe_out.get(pid)
+        if rec is None:
+            log.info("[probe] 收到未知/过期的 probe_result %s", pid)
+            return
+        rec["result"] = body
+        rec["event"].set()
+
+    def _peer_on_probe(self, env):
+        """对端收到只读探测：用 plan-only/readonly 跑一次，不改任何状态。"""
+        frm = env.get("from") or ""
+        tid = env.get("task_id") or ""
+        body = env.get("body") or {}
+        pid = str(body.get("probe_id") or tid)
+        question = str(body.get("question") or "").strip()
+        budget = body.get("budget") or {}
+        try:
+            timeout_sec = float(budget.get("timeout_sec") or 60)
+        except (TypeError, ValueError):
+            timeout_sec = 60.0
+        timeout_sec = max(5.0, min(timeout_sec, 120.0))
+
+        def _reply(text, is_error=False, timed_out=False, elapsed=0.0):
+            if self.bus is not None:
+                self.bus.publish(frm, "probe_result", task_id=tid, body={
+                    "probe_id": pid, "text": text,
+                    "is_error": bool(is_error), "timed_out": bool(timed_out),
+                    "elapsed": round(float(elapsed), 1)})
+
+        if not question:
+            _reply("空探测问题", is_error=True)
+            return
+        cwd = self.cc_cwd or os.getcwd()
+        try:
+            caps = self._caps(cwd)
+        except Exception as e:                     # noqa: BLE001
+            _reply("能力检查失败：%s" % e, is_error=True)
+            return
+        if not getattr(caps, "probe_ok", False):
+            _reply("本端点（%s）不能保证强制只读，拒绝探测。"
+                   % (getattr(caps, "name", "?"),), is_error=True)
+            return
+        with self._probe_lock:
+            if len(self._probes_active) >= 2:
+                busy = True
+            else:
+                busy = False
+                self._probes_active.add(pid)
+        if busy:
+            _reply("本端点正在处理其它探测，请稍后再试。", is_error=True)
+            return
+        t0 = time.time()
+        try:
+            r = self.runner.clone() if hasattr(self.runner, "clone") else self.runner
+            try:
+                r.timeout = min(float(getattr(r, "timeout", 600) or 600),
+                                timeout_sec)
+            except Exception:                      # noqa: BLE001
+                pass
+            name = (getattr(caps, "name", "") or "").lower()
+            if name == "opencode":
+                extra = {"CC_MODE": "readonly"}
+                hint = "只回答被问的问题，回答保持简短；不要通读或总结整个项目。"
+            else:
+                extra = {"CC_PLAN_ONLY": "1"}
+                hint = ("当前为只读探测模式：Bash 不在只读白名单里（ls/find 等命令会被拒绝），"
+                        "请使用 Glob/Grep/Read；只回答被问的问题，保持简短，"
+                        "不要通读或总结整个项目。")
+            prompt = ("这是一次只读探测（只允许只读工具；写操作/命令会被拒绝）。"
+                      + hint + "\n\n"
+                      "请基于只读调查回答下面的问题，不要修改任何东西：\n\n"
+                      + question)
+            res = r.run(prompt, None, cwd, extra_env=extra)
+            text = (res or {}).get("text") or ""
+            timed_out = bool((res or {}).get("timed_out"))
+            err = (bool((res or {}).get("is_error"))
+                   or bool((res or {}).get("fatal")) or timed_out)
+            elapsed = time.time() - t0
+            log.info("[probe] 对端探测完成 from=%s pid=%s err=%s timed_out=%s %.1fs",
+                     frm, pid, err, timed_out, elapsed)
+            _reply(text, is_error=err, timed_out=timed_out, elapsed=elapsed)
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[probe] 对端探测异常")
+            _reply("%s: %s" % (type(e).__name__, e), is_error=True,
+                   elapsed=time.time() - t0)
+        finally:
+            with self._probe_lock:
+                self._probes_active.discard(pid)
+
+    # ---- 委托（协同草案 → 强制卡 → 派发）----
+
+    def _control_agent_delegate(self, args, by):
+        args = args or {}
+        req_id = str(args.get("req_id") or "")
+        try:
+            control_mod._safe_req_id(req_id)
+        except Exception as e:                     # noqa: BLE001
+            return False, "缺少/非法 req_id：%s" % e
+        run = self._resolve_agent_run(args)
+        if run is None:
+            return False, ("找不到当前任务（run_id 无效/已结束；按 cwd 也没能唯一确定）。"
+                           "不能在任务外调用 delegate。")
+        if run.get("remote"):
+            return False, "v1 不支持子任务继续委托（不做多跳）。"
+        if run.get("draft"):
+            return False, "起草阶段只允许只读探测（probe），不能 delegate 派活。"
+        ep = str(args.get("endpoint") or "").strip()
+        if not ep:
+            return False, "缺少 endpoint（先调 endpoints/probe 选端点）。"
+        _bus = getattr(self, "bus", None)
+        if _bus is None:
+            return False, "总线未启用（CC_BUS=0），无法委托。"
+        if ep not in (getattr(_bus, "peers", []) or []):
+            return False, "未知端点：%s" % ep
+        text = str(args.get("text") or "").strip()
+        if not text:
+            return False, "缺少派活正文 text。"
+        if not self._collab_cells_ready():
+            return False, "控制目录不可用（无法留痕），本次未派发。"
+        if not self._collab_require_ledger():
+            return False, "证据库不可用（无法留痕），本次未派发（fail-closed）。"
+        if not run.get("parent_id"):
+            return False, "找不到本轮任务的账本行（无法留痕），本次未派发。"
+        try:
+            timeout_sec = float(args.get("timeout_sec") or 0)
+        except (TypeError, ValueError):
+            timeout_sec = 0.0
+        if timeout_sec <= 0:
+            timeout_sec = float(self.collab_timeout or 660)
+        timeout_sec = max(5.0, min(timeout_sec, float(self.collab_timeout or 660)))
+
+        contract_doc = run.get("contract_doc")
+        if contract_doc is not None:
+            scope = (contract_doc.get("scope") or {})
+            allowed = set(str(x).strip() for x in (scope.get("endpoints") or []))
+            if ep not in allowed:
+                return False, ("端点 `%s` 不在冻结的合同范围 scope.endpoints 内"
+                               "（允许：%s）；拒绝派发。" % (ep, "、".join(sorted(allowed)) or "无"))
+        else:
+            mode = str(run.get("mode") or "inherit").lower()
+            if mode == "readonly":
+                return False, "当前会话是 /mode readonly，不允许发起协同委托。"
+            info = self._peer_snapshot(ep)
+            if not info or not info.get("online"):
+                return False, "端点 `%s` 不在线（最近 90 秒没有心跳）。" % ep
+
+        def _post():
+            threading.Thread(target=self._agent_delegate_worker,
+                             args=(run, req_id, ep, text, timeout_sec),
+                             daemon=True, name="agent-delegate").start()
+
+        return True, "已受理 delegate", _post, {"pending": True,
+                                                  "req_id": req_id}
+
+    def _collab_cells_ready(self):
+        return bool(getattr(self, "control_dir", ""))
+
+    def _agent_delegate_worker(self, run, req_id, proposed, text, timeout_sec):
+        parent_id = run.get("parent_id") or ""
+        chatid, chat_type = run.get("chatid"), run.get("chat_type")
+        userid = run.get("userid") or ""
+        run_id = run.get("run_id") or ""
+        collab_id = "cl-" + uuid.uuid4().hex[:12]
+        child_id = children_mod.new_child_id()
+        contract_doc = run.get("contract_doc")
+        out = None
+        try:
+            self._collab_event(parent_id, "collab_draft", {
+                "collab_id": collab_id, "proposed_endpoint": proposed,
+                "text_sha256": collab.text_sha(text),
+                "excerpt": collab.clip(text, 200), "run_id": run_id,
+                "contract": contract_doc is not None})
+
+            if contract_doc is not None:
+                # 合同确认卡即授权：直接派发（不逐次弹协同卡）。
+                chosen = proposed
+                self._collab_event(parent_id, "collab_decision", {
+                    "collab_id": collab_id, "kind": "contract_scope",
+                    "endpoint": chosen, "userid": userid,
+                    "reason": "合同确认卡已授权"})
+                out = self._collab_dispatch(
+                    parent_id=parent_id, collab_id=collab_id, child_id=child_id,
+                    chatid=chatid, chat_type=chat_type, userid=userid,
+                    run_id=run_id, chosen=chosen, text=text,
+                    timeout_sec=timeout_sec, contract_doc=contract_doc,
+                    proposed_endpoint=proposed)
+            else:
+                # 普通会话：每份新草案都强制弹一次选择卡（无视 /mode）。
+                eps = [e for e in self._collab_endpoints() if e.get("online")]
+                if not eps:
+                    out = {"ok": False, "kind": "reject", "status": "no_endpoint",
+                           "error": "当前没有在线的对端端点。", "run_id": run_id}
+                    self._write_collab_result(req_id, out)
+                    return
+                ev = threading.Event()
+                rec = {
+                    "collab_id": collab_id, "run_id": run_id,
+                    "parent_id": parent_id, "child_id": child_id,
+                    "chatid": chatid, "chat_type": chat_type, "userid": userid,
+                    "text": text, "proposed_endpoint": proposed,
+                    "endpoints": eps, "ttl_sec": int(self.collab_card_ttl),
+                    "event": ev, "resolved": False, "decision": None,
+                    "created": time.time(), "card_token": "", "card_req": None,
+                }
+                with self._collab_lock:
+                    self._collab_cards[collab_id] = rec
+                r = self._collab_send_card(rec)
+                self._collab_event(parent_id, "collab_card_shown", {
+                    "collab_id": collab_id,
+                    "endpoints": [e.get("endpoint") for e in eps],
+                    "sent": bool(r.get("sent")),
+                    "errmsg": r.get("errmsg") or ""})
+                if not r.get("sent"):
+                    self._collab_resolve(collab_id, "reject",
+                                         reason="协同卡未送达：%s"
+                                                % (r.get("errmsg") or r.get("errcode")))
+                ttl = float(self.collab_card_ttl or 180)
+                timer = threading.Timer(ttl, self._collab_expire, args=(collab_id,))
+                timer.daemon = True
+                rec["timer"] = timer
+                timer.start()
+                ev.wait(ttl + 5.0)
+                with self._collab_lock:
+                    cur = self._collab_cards.get(collab_id) or {}
+                    decision = dict(cur.get("decision") or {})
+                if not decision:
+                    self._collab_resolve(collab_id, "timeout",
+                                         reason="等待选择超时")
+                    with self._collab_lock:
+                        cur = self._collab_cards.get(collab_id) or {}
+                        decision = dict(cur.get("decision") or {})
+                kind = decision.get("kind") or "timeout"
+                if kind == "endpoint":
+                    chosen = decision.get("endpoint") or proposed
+                    out = self._collab_dispatch(
+                        parent_id=parent_id, collab_id=collab_id,
+                        child_id=child_id, chatid=chatid, chat_type=chat_type,
+                        userid=userid, run_id=run_id, chosen=chosen, text=text,
+                        timeout_sec=timeout_sec, contract_doc=None,
+                        proposed_endpoint=proposed)
+                elif kind == "custom":
+                    out = {"ok": False, "kind": "custom", "status": "custom",
+                           "text": decision.get("text") or "",
+                           "run_id": run_id, "collab_id": collab_id}
+                else:
+                    out = {"ok": False, "kind": "reject",
+                           "status": kind, "reason": decision.get("reason") or "",
+                           "error": decision.get("reason") or "用户拒绝/超时",
+                           "run_id": run_id, "collab_id": collab_id}
+        except Exception as e:                     # noqa: BLE001
+            log.exception("[collab] delegate 失败")
+            out = {"ok": False, "kind": "error", "status": "error",
+                   "error": "%s: %s" % (type(e).__name__, e),
+                   "run_id": run_id, "collab_id": collab_id}
+        finally:
+            with self._collab_lock:
+                self._collab_cards.pop(collab_id, None)
+            with self._collab_wait_lock:
+                self._collab_wait.pop(child_id, None)
+        if out is not None:
+            self._write_collab_result(req_id, out)
+
+    def _write_collab_result(self, req_id, obj):
+        if not req_id or not self.control_dir:
+            return
+        try:
+            control_mod.write_result(self.control_dir, req_id, obj)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[collab] 写结果文件失败 %s：%s", req_id, e)
+
+    def _collab_dispatch(self, parent_id, collab_id, child_id, chatid,
+                         chat_type, userid, run_id, chosen, text, timeout_sec,
+                         contract_doc=None, proposed_endpoint=None):
+        """真正发信封 + 等结果 + 留痕收口。返回给 Agent CLI 的结果 dict。"""
+        t0 = time.time()
+        # 用户在选择卡上改选了固定端点（chosen != Agent 原拟）：必须让结果
+        # 对 Agent 显式可见，否则它会沿用自己草案/用户原话里的端点写结论
+        # （2026-12-23 03:03 真机：实际派给 pi/claude，主 Agent 仍回显 pi/opencode）。
+        override = {}
+        if (proposed_endpoint and chosen
+                and str(proposed_endpoint) != str(chosen)):
+            override = {"proposed_endpoint": str(proposed_endpoint),
+                        "overridden": True}
+        contract = None
+        if contract_doc is not None:
+            items = criteria.items_for_endpoint(contract_doc, chosen)
+            contract = {
+                "criteria_hash": criteria.criteria_hash(contract_doc),
+                "scope": contract_doc.get("scope") or {},
+                "items": items,
+                "parent_task_id": parent_id,
+            }
+        # 子任务登记（本机登记表，host=远端端点 id）
+        reg = self._children()
+        if reg is not None:
+            try:
+                reg.register(task_id=parent_id, parent_id=parent_id,
+                             session={"chat_id": chatid, "chat_type": chat_type},
+                             child_id=child_id,
+                             label=("%s: %s" % (chosen, collab.clip(text, 40))),
+                             kind="remote", host=chosen,
+                             scope={"endpoint": chosen})
+                self._collab_event(parent_id, "child_registered", {
+                    "child_id": child_id, "parent_id": parent_id,
+                    "host": chosen, "label": collab.clip(text, 60),
+                    "kind": "remote"})
+            except Exception as e:                 # noqa: BLE001
+                log.error("[collab] 子任务登记失败 %s：%s", child_id, e)
+        # 发送前登记等待记录
+        ev = threading.Event()
+        wait_rec = {
+            "event": ev, "run_id": run_id, "collab_id": collab_id,
+            "child_id": child_id, "parent_id": parent_id, "endpoint": chosen,
+            "chunks": Reassembler(), "evaluation": None, "result": None,
+            "done": False, "created": time.time(), "text": text,
+            "contract": contract is not None,
+        }
+        with self._collab_wait_lock:
+            self._collab_wait[child_id] = wait_rec
+        req_kind = "contract" if contract is not None else "task"
+        body = {
+            "kind": req_kind, "text": text,
+            "conv": "%s:%s" % (chatid, chat_type),
+            "deadline_sec": int(timeout_sec),
+            "parent_task_id": parent_id, "child_id": child_id,
+        }
+        if contract is not None:
+            body["contract"] = contract
+        self._collab_event(parent_id, "collab_dispatched", {
+            "collab_id": collab_id, "child_id": child_id,
+            "endpoint": chosen, "kind": req_kind})
+        ok = False
+        try:
+            ok = self.bus.publish(chosen, "request", task_id=child_id, body=body)
+        except Exception as e:                     # noqa: BLE001
+            log.error("[collab] 派发失败：%s", e)
+        if not ok:
+            failed = {"ok": False, "kind": "dispatch", "status": "send_failed",
+                      "endpoint": chosen, "child_id": child_id,
+                      "collab_id": collab_id, "run_id": run_id,
+                      "error": "发送失败（总线未连接）", **override}
+            self._collab_finish_child(parent_id, collab_id, child_id, chosen,
+                                      userid, "send_failed", failed, t0, None)
+            self._collab_set_result(child_id, failed)
+            return failed
+        # 等对端收口
+        ev.wait(timeout_sec + 2.0)
+        with self._collab_wait_lock:
+            cur = self._collab_wait.get(child_id) or {}
+        if not ev.is_set() or cur.get("result") is None:
+            # 超时：发 stop，如实收口
+            try:
+                self.bus.publish(chosen, "stop", task_id=child_id,
+                                 body={"reason": "timeout"})
+            except Exception:                      # noqa: BLE001
+                pass
+            timeout_res = {"ok": False, "kind": "timeout", "status": "timeout",
+                           "endpoint": chosen, "child_id": child_id,
+                           "collab_id": collab_id, "run_id": run_id,
+                           "error": "远程任务超时（%.0f 秒没有结果），已请求停止。"
+                                    % float(timeout_sec), **override}
+            self._collab_finish_child(parent_id, collab_id, child_id, chosen,
+                                      userid, "timeout", timeout_res, t0, None)
+            self._collab_set_result(child_id, timeout_res)
+            return timeout_res
+        r = dict(cur.get("result") or {})
+        evaluation = cur.get("evaluation")
+        stopped = bool(r.get("stopped"))
+        is_error = bool(r.get("is_error"))
+        status = "stopped" if stopped else ("error" if is_error else "closed")
+        out = {
+            "ok": bool(not is_error and not stopped),
+            "kind": "result" if (not stopped and not is_error) else status,
+            "status": status, "endpoint": chosen, "child_id": child_id,
+            "collab_id": collab_id, "run_id": run_id,
+            "text": r.get("text") or "",
+            "elapsed": r.get("elapsed") or round(time.time() - t0, 1),
+            **override,
+        }
+        if is_error:
+            out["error"] = collab.clip(r.get("text") or "执行端出错", 300)
+        if evaluation:
+            out["evaluation"] = evaluation
+        self._collab_finish_child(parent_id, collab_id, child_id, chosen,
+                                  userid, status, out, t0, evaluation)
+        self._collab_set_result(child_id, out)
+        return out
+
+    def _collab_finish_child(self, parent_id, collab_id, child_id, endpoint,
+                             userid, status, out, t0, evaluation):
+        elapsed = round(max(0.0, time.time() - t0), 1)
+        payload = {
+            "collab_id": collab_id, "child_id": child_id,
+            "endpoint": endpoint, "status": status, "elapsed": elapsed,
+            "bytes": len((out or {}).get("text") or ""),
+            "text_sha256": collab.text_sha((out or {}).get("text") or ""),
+            "excerpt": collab.clip((out or {}).get("text") or "", 200),
+        }
+        # v2.4.0：远端桥回传的判据结论/enforcement 一并入账（只靠 runs 文件
+        # 查不到 OpenCode 无令牌闸门之类的事实）。
+        if isinstance(evaluation, dict) and evaluation:
+            payload["evaluation"] = evaluation
+        self._collab_event(parent_id, "collab_result", payload)
+        reg = self._children()
+        if reg is not None:
+            try:
+                reg.mark_stopped(child_id, status)
+                self._collab_event(parent_id, "child_stopped", {
+                    "child_id": child_id, "reason": status})
+            except Exception as e:                 # noqa: BLE001
+                log.debug("[collab] child mark_stopped 失败 %s：%s", child_id, e)
+        if isinstance(evaluation, dict) and (
+                evaluation.get("results") or evaluation.get("enforcement")):
+            with self._collab_wait_lock:
+                cur = self._task_remote_evals.setdefault(parent_id, [])
+                ev = dict(evaluation)
+                ev["endpoint"] = endpoint
+                cur.append(ev)
+
+    def _collab_set_result(self, child_id, result):
+        with self._collab_wait_lock:
+            rec = self._collab_wait.get(child_id)
+            if rec is None:
+                return
+            rec["result"] = result
+            rec["done"] = True
+            ev = rec.get("event")
+        if ev is not None:
+            ev.set()
+
+    def _collab_wait_rec(self, tid):
+        with self._collab_wait_lock:
+            rec = self._collab_wait.get(str(tid or ""))
+            return rec
+
+    def _collab_on_accept(self, env, rec):
+        body = env.get("body") or {}
+        if not body.get("ok"):
+            reason = body.get("reason") or "对端拒绝"
+            res = {"ok": False, "kind": "reject", "status": "refused",
+                   "endpoint": rec.get("endpoint"), "child_id": rec.get("child_id"),
+                   "error": "对端拒绝：%s" % reason, "text": ""}
+            self._collab_event(rec.get("parent_id"), "collab_accepted", {
+                "collab_id": rec.get("collab_id"), "child_id": rec.get("child_id"),
+                "endpoint": rec.get("endpoint"), "ok": False, "reason": reason})
+            self._collab_set_result(rec.get("child_id"), res)
+            return
+        self._collab_event(rec.get("parent_id"), "collab_accepted", {
+            "collab_id": rec.get("collab_id"), "child_id": rec.get("child_id"),
+            "endpoint": rec.get("endpoint"), "ok": True})
+
+    def _collab_on_started(self, env, rec):
+        self._collab_event(rec.get("parent_id"), "collab_started", {
+            "collab_id": rec.get("collab_id"), "child_id": rec.get("child_id"),
+            "endpoint": rec.get("endpoint"),
+            "started_at": (env.get("body") or {}).get("started_at") or time.time()})
+
+    def _collab_on_result(self, env, rec):
+        body = env.get("body") or {}
+        parts = int(body.get("parts") or 1)
+        part = int(body.get("part") or 1)
+        text = body.get("text") or ""
+        if parts > 1:
+            try:
+                text = rec["chunks"].add(env.get("task_id") or "", part, parts, text)
+            except ValueError as e:
+                log.warning("[collab] 结果分片错误 %s：%s", env.get("task_id"), e)
+                text = None
+            if text is None:
+                return
+        if isinstance(body.get("evaluation"), dict):
+            rec["evaluation"] = body["evaluation"]
+        res = {"text": text, "is_error": bool(body.get("is_error")),
+               "stopped": bool(body.get("stopped")),
+               "elapsed": body.get("elapsed"), "evaluation": rec.get("evaluation")}
+        self._collab_set_result(rec.get("child_id"), res)
+
+    def _collab_on_error(self, env, rec):
+        body = env.get("body") or {}
+        reason = body.get("reason") or "对端报错"
+        res = {"ok": False, "kind": "error", "status": "error",
+               "endpoint": rec.get("endpoint"), "child_id": rec.get("child_id"),
+               "error": reason, "text": ""}
+        self._collab_event(rec.get("parent_id"), "collab_result", {
+            "collab_id": rec.get("collab_id"), "child_id": rec.get("child_id"),
+            "endpoint": rec.get("endpoint"), "status": "error",
+            "error": reason})
+        self._collab_set_result(rec.get("child_id"), res)
 
     def _remote_progress_send(self, job, kind, desc, n):
         remote = job.get("remote") or {}
@@ -737,13 +1716,16 @@ class CoreMixin:
                                "step": int(n or 0),
                                "elapsed": round(elapsed, 1)})
 
-    def _remote_chunks(self, text):
-        """按 `CC_BUS_MAX_BYTES` 给 `result.text` 分片（UTF-8 边界）。"""
+    def _remote_chunks(self, text, reserve=0):
+        """按 `CC_BUS_MAX_BYTES` 给 `result.text` 分片（UTF-8 边界）。
+
+        `reserve` 给同一信封里的附加字段（例如合同 evaluation）留字节。
+        """
         text = text or ""
         limit = 65536
         if self.bus is not None:
             limit = int(getattr(self.bus, "max_bytes", limit) or limit)
-        limit = max(256, limit - 1024)      # 给信封头留余量
+        limit = max(256, limit - 1024 - max(0, int(reserve or 0)))
         if len(text.encode("utf-8")) <= limit:
             return [text]
         return split_text(text, limit)
@@ -756,15 +1738,26 @@ class CoreMixin:
             log.warning("[bus] 远程结果无法回传（bus=%s task=%s peer=%s）",
                         bool(self.bus), tid, peer)
             return
-        parts = self._remote_chunks(text)
-        n = len(parts)
         elapsed = max(0.0, time.time() - float(remote.get("started")
                                                or time.time()))
+        ev = job.get("_peer_eval")
+        ev_len = 0
+        if isinstance(ev, dict):
+            try:
+                ev_len = len(json.dumps(ev, ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8"))
+            except (TypeError, ValueError):
+                ev_len = 2048
+        parts = self._remote_chunks(text, reserve=(ev_len + 256) if ev else 0)
+        n = len(parts)
         for i, part in enumerate(parts, 1):
-            self.bus.publish(peer, "result", task_id=tid, body={
+            body = {
                 "text": part, "is_error": bool(is_error),
                 "stopped": bool(stopped), "elapsed": round(elapsed, 1),
-                "part": i, "parts": n})
+                "part": i, "parts": n}
+            if isinstance(ev, dict) and i == n:
+                body["evaluation"] = ev
+            self.bus.publish(peer, "result", task_id=tid, body=body)
 
     def _job_finish_text(self, job, st, text, is_error=False, stopped=False):
         """普通任务走平台；远程任务只回结果信封（执行端不刷屏）。"""
@@ -780,19 +1773,31 @@ class CoreMixin:
         if not peers:
             return "没有配置 `CC_BUS_PEERS`。"
         now = time.time()
-        lines = ["**总线设备**", ""]
+        lines = ["**总线端点**（`设备/agent`）", ""]
         with self._remote_lock:
             info = dict(self._peer_info)
+        groups = {}
         for p in peers:
-            d = info.get(p)
-            if d and now - float(d.get("last") or 0) < 90:
-                lines.append("- `%s` 在线 · v%s · %s · 审批=%s"
-                             % (p, d.get("version") or "?",
-                                d.get("harness") or "?",
-                                "开" if d.get("approval") else "关"))
-            else:
-                lines.append("- `%s` 未见心跳（>90s）" % p)
-        lines += ["", "派活用：`/to <设备> <内容>`"]
+            dev = str(p).split("/", 1)[0]
+            groups.setdefault(dev, []).append(p)
+        for dev in sorted(groups):
+            lines.append("**%s**" % dev)
+            for p in groups[dev]:
+                ag = p.split("/", 1)[1] if "/" in p else p
+                d = info.get(p)
+                if d and now - float(d.get("last") or 0) < 90:
+                    flags = ["在线", "v%s" % (d.get("version") or "?"),
+                             str(d.get("harness") or "?"),
+                             "审批=%s" % ("开" if d.get("approval") else "关"),
+                             "探测=%s" % ("可" if d.get("probe_ok") else "否"),
+                             "合同=%s" % ("可" if d.get("contract_ok") else "否")]
+                    lines.append("  - `%s` %s" % (ag, " · ".join(flags)))
+                else:
+                    lines.append("  - `%s` 未见心跳（>90s）" % ag)
+        me = getattr(self, "endpoint", "") or getattr(self.bus, "endpoint", "")
+        if me:
+            lines += ["", "本端端点：`%s`" % me]
+        lines += ["", "派活用：`/to <端点> <内容>`（如 `/to pi/opencode …`）"]
         return "\n".join(lines)
 
 
@@ -1063,10 +2068,39 @@ class CoreMixin:
             #    远端 / 没有 PID 的，令牌已吊销，但进程本身未确认。
             for k in kids:
                 kid_id = str(k.get("child_id"))
-                host = str(k.get("host") or "local").lower()
+                host_raw = str(k.get("host") or "local")
+                host = host_raw.lower()
                 pid = k.get("pid")
                 if host not in ("", "local"):
-                    after, ok = "remote", False
+                    # v2.4.0：远端子任务 —— 发 stop 信封；能等到 stopped 回执才算已停，
+                    # 等不到就如实写 stop_sent / unreachable（不谎称已停）。
+                    sent = False
+                    _bus = getattr(self, "bus", None)
+                    if _bus is not None:
+                        try:
+                            sent = _bus.publish(host_raw, "stop",
+                                                task_id=kid_id,
+                                                body={"reason": "user"})
+                        except Exception:          # noqa: BLE001
+                            sent = False
+                    stopped = False
+                    rec = None
+                    try:
+                        rec = self._collab_wait_rec(kid_id)
+                    except Exception:              # noqa: BLE001
+                        rec = None
+                    if sent and rec is not None:
+                        try:
+                            rec["event"].wait(2.0)
+                            rr = rec.get("result") or {}
+                            stopped = bool(rr.get("stopped")) or \
+                                str(rr.get("status") or "") in ("stopped", "cancelled")
+                        except Exception:          # noqa: BLE001
+                            stopped = False
+                    if stopped:
+                        after, ok = "stopped", True
+                    else:
+                        after, ok = ("stop_sent" if sent else "unreachable"), False
                 elif not pid:
                     after, ok = "no_pid", False
                 else:
@@ -1080,7 +2114,7 @@ class CoreMixin:
                     try:
                         if ok:
                             reg.mark_stopped(kid_id, "killed")
-                        elif after in ("remote", "no_pid"):
+                        elif after in ("stop_sent", "unreachable", "no_pid"):
                             # 进程未确认，但授权已经没了 —— 记 lost，别让它永远"在跑"。
                             reg.update(kid_id, status="lost",
                                        stop_reason=after + "_token_revoked",
@@ -1355,6 +2389,8 @@ class CoreMixin:
                                    "userid": userid, "chatid": chatid,
                                    "mode": "draft"}
         r = self._attach_runner(chatid, chat_type)
+        task_id = new_task_id()
+        draft_run = ""
         try:
             # 合同模式 fail-closed：没有证据库就不开始（§6）。
             if self._ledger_opt() is None:
@@ -1371,12 +2407,21 @@ class CoreMixin:
                         % (caps.why_token or "当前 harness 不可用"))
             plan_timeout = self._plan_timeout()
             r.timeout = min(float(getattr(r, "timeout", 600) or 600), plan_timeout)
+            # v2.4.0：起草阶段也可以只读探测其它端点（B 方案）。给 draft 一个
+            # run 上下文（parent_id 用 dr-… 临时 id，探测事件记它名下；不建 task 行）。
+            draft_run = self._register_run({
+                "chatid": chatid, "chat_type": chat_type, "userid": userid,
+                "parent_id": task_id, "task_id": "", "cwd": cwd,
+                "contract_doc": None, "mode": "ask", "draft": True})
             log.info("[task] 起草开始 chat=%s/%s 预算=%ds note=%.40r",
                      chatid, chat_type, plan_timeout, note)
-            kw = {"extra_env": {"CC_PLAN_ONLY": "1"}}
+            kw = {"extra_env": {"CC_PLAN_ONLY": "1", "CC_RUN_ID": draft_run,
+                                "CC_AGENTCTL": self._agentctl_path()}}
             if on_progress is not None:
                 kw["on_progress"] = on_progress
-            res = r.run(task_flow.build_prompt(request, note), None, cwd, **kw)
+            res = r.run(task_flow.build_prompt(request, note,
+                                               endpoints=self._collab_endpoints()),
+                        None, cwd, **kw)
             text = (res or {}).get("text") or ""
             if (res or {}).get("timed_out"):
                 return ("❌ 起草超时（%d 秒内没有给出判据）。\n"
@@ -1394,9 +2439,9 @@ class CoreMixin:
                 log.warning("[task] 草案没有 JSON text=%.800r", text)
                 return ("❌ 起草失败：模型没有给出合法 JSON，**没有冻结任何东西**。\n"
                         "> 原文（前 400 字）：%s\n"
-                        "> 可以回 2 重拟，或把请求说得更具体。"
+                        "> 这次没有生成可确认的草案，请重新发 `/task ...`"
+                        "（可把请求说得更具体）。"
                         % (" ".join(text.split())[:400] or "（无输出）"))
-            task_id = new_task_id()
             req_sha = criteria.sha256_text(request)
             try:
                 doc = task_flow.build_doc(task_id, req_sha, draft)
@@ -1406,15 +2451,22 @@ class CoreMixin:
                 log.warning("[task] 判据草案被拒 task=%s err=%s draft=%.800r",
                             task_id, e, text)
                 return ("❌ 起草出的判据不合法，**已拒绝冻结**：\n> %s\n"
-                        "> 回 2 重拟，或把请求说得更具体。" % e)
+                        "> 这次没有生成可确认的草案，请重新发 `/task ...`"
+                        "（可把请求说得更具体）。" % e)
             self._pending_put(slot, {"task_id": task_id, "doc": doc,
                                      "request": request, "note": note,
                                      "created": time.time(), "userid": userid,
                                      "chatid": chatid, "chat_type": chat_type})
-            log.info("[task] 起草完成 task=%s 判据=%d", task_id,
-                     len(doc.get("items") or []))
+            log.info("[task] 起草完成 task=%s 判据=%d scope.endpoints=%s",
+                     task_id, len(doc.get("items") or []),
+                     list((doc.get("scope") or {}).get("endpoints") or []))
             return task_flow.format_confirm_text(doc)
         finally:
+            if draft_run:
+                try:
+                    self._drop_run(draft_run)
+                except Exception:                  # noqa: BLE001
+                    pass
             with self._job_lock:
                 self._current.pop(slot, None)
                 self._runners.pop(slot, None)
@@ -1716,10 +2768,79 @@ class CoreMixin:
         status = task_flow.task_status_from_run(res)
         results, err = [], ""
         report = None                              # P2 稽核报告（只读、只报）
+        remote_enforcements = []                   # 对端桥上报的执行约束能力位
         try:
             if led is None:
                 raise LedgerError("证据库不可用")
-            results, evidence = criteria.evaluate(doc, base=cwd)
+            results, evidence = criteria.evaluate(doc, base=cwd, endpoint="")
+            # v2.4.0：合并对端桥回传的判据结论（远端项由对端桥在本机求值）。
+            remote_results, remote_evidence = [], []
+            if hasattr(self, "_collab_wait_lock"):
+                with self._collab_wait_lock:
+                    remote_evals = list(
+                        self._task_remote_evals.pop(task_id, []) or [])
+            else:
+                remote_evals = []
+            frozen_hash = ""
+            try:
+                frozen_hash = criteria.criteria_hash(doc)
+            except Exception:                      # noqa: BLE001
+                frozen_hash = ""
+            by_item = {}
+            seen_enforce_ep = set()
+            for ev in remote_evals:
+                ep = str(ev.get("endpoint") or "")
+                eh = str(ev.get("criteria_hash") or "")
+                if frozen_hash and eh and eh != frozen_hash:
+                    log.warning("[task] 远端判据哈希不匹配 task=%s ep=%s，忽略",
+                                task_id, ep)
+                    continue
+                enf = ev.get("enforcement")
+                if ep and isinstance(enf, dict) and ep not in seen_enforce_ep:
+                    seen_enforce_ep.add(ep)
+                    remote_enforcements.append({"endpoint": ep,
+                                                "enforcement": dict(enf)})
+                for rr in ev.get("results") or []:
+                    if not isinstance(rr, dict):
+                        continue
+                    by_item[(ep, str(rr.get("id") or ""))] = rr
+                for e in ev.get("evidence") or []:
+                    row = dict(e)
+                    ref = str(row.get("ref") or "")
+                    if ep and ref and not ref.startswith(ep + ":"):
+                        row["ref"] = "%s:%s" % (ep, ref)
+                    remote_evidence.append(row)
+            # 按 doc 里的判据顺序重排：本地 → 远端（缺失的远端项 fail-closed 记 unknown）
+            local_map = {str(r.get("id")): r for r in results}
+            final_results = []
+            for item in doc.get("items") or []:
+                iid = str(item.get("id") or "")
+                ep = str(item.get("endpoint") or "").strip()
+                if not ep:
+                    if iid in local_map:
+                        final_results.append(local_map[iid])
+                    continue
+                rr = by_item.get((ep, iid))
+                if rr:
+                    row = dict(rr)
+                    row["endpoint"] = ep
+                    row["title"] = item.get("title") or row.get("title") or ""
+                    row["weight"] = item.get("weight") or row.get("weight") or "required"
+                    ref = str(row.get("evidence_ref") or "")
+                    if ref and not ref.startswith(ep + ":"):
+                        row["evidence_ref"] = "%s:%s" % (ep, ref)
+                    row["checker"] = "remote-bridge:%s" % ep
+                    final_results.append(row)
+                else:
+                    final_results.append({
+                        "id": iid, "title": item.get("title") or "",
+                        "weight": item.get("weight") or "required",
+                        "verdict": "unknown",
+                        "detail": "执行端 %s 未返回该项判定（拒绝/离线/超时/未委托）" % ep,
+                        "evidence_ref": None, "endpoint": ep,
+                        "checker": "remote-bridge:%s" % ep})
+            results = final_results
+            evidence = list(evidence) + list(remote_evidence)
             # HOTL「沉默即通过」：正常跑完的任务里 manual 判据默认视同通过，
             # 但 checker 明确写 `assumed:bridge` —— 账本永远分得清人判的和默认的，
             # 事后 `/verdict … fail` 追加一行即可覆盖。
@@ -1736,14 +2857,17 @@ class CoreMixin:
                     assumed_ids.append(r["id"])
                 led.add_verdict(task_id, r["id"], r["verdict"],
                                 r.get("evidence_ref"),
-                                checker="assumed:bridge" if assumed else "machine")
+                                checker=("assumed:bridge" if assumed else
+                                         (r.get("checker") or "machine")))
             if assumed_ids:
                 led.add_event(task_id, "manual_assumed", {"items": assumed_ids})
                 log.info("[task] manual 默认通过 task=%s items=%s",
                          task_id, ",".join(assumed_ids))
             for e in evidence:
                 led.add_evidence(task_id, e["ref"], e["kind"], e.get("path"))
-            led.add_event(task_id, "evaluated", {"n": len(results), "status": status})
+            led.add_event(task_id, "evaluated", {
+                "n": len(results), "status": status,
+                "remote_enforcement": remote_enforcements})
             # P3 语义稽核要读**最终答复**。证据库在本地、hook 已把它硬 deny 给执行端；
             # 存节选是为了 `/audit --llm` 事后也能复核（不是第二真源，只是证据）。
             try:
@@ -1779,7 +2903,8 @@ class CoreMixin:
                 note = "任务被停止；以下是**已经产生**的改动/产物上的判定。"
             elif status == "failed":
                 note = "任务执行出错；以下是**已经产生**的改动/产物上的判定。"
-            text = task_flow.format_receipt_text(doc, results, task_id, note)
+            text = task_flow.format_receipt_text(
+                doc, results, task_id, note, enforcements=remote_enforcements)
         try:
             self.plat_send_text(chatid, chat_type, text)
         except Exception as e:                     # noqa: BLE001
@@ -1994,6 +3119,15 @@ class CoreMixin:
             self.plat_reply(response_url, "已开新会话：下一轮不会记得之前的内容。")
             return
         if cmd == "/stop":
+            # 本会话还有待决定的协同卡 ⇒ 按拒绝收口（不留一个永远点不动的卡）
+            pend_cards = []
+            if hasattr(self, "_collab_lock"):
+                with self._collab_lock:
+                    pend_cards = [cid for cid, rec in self._collab_cards.items()
+                                  if not rec.get("resolved")
+                                  and (rec.get("chatid"), rec.get("chat_type")) == (chatid, chat_type)]
+            for cid in pend_cards:
+                self._collab_resolve(cid, "reject", reason="用户 /stop")
             # 本会话有在途远程任务 ⇒ 先请对端停止（本会话此时不可能同时在跑本地任务）。
             tid = self._remote_for_slot(chatid, chat_type)
             if tid:
@@ -2306,6 +3440,10 @@ class CoreMixin:
             "child_register": self._control_child_register,
             "child_list": self._control_child_list,
             "child_heartbeat": self._control_child_heartbeat,
+            # v2.4.0：Agent 只读探测 / 协同委托（窄接口；强制协同卡在桥里）
+            "agent_endpoints": self._control_agent_endpoints,
+            "agent_probe": self._control_agent_probe,
+            "agent_delegate": self._control_agent_delegate,
         }
 
     def _control_child_register(self, args, by):
@@ -2651,7 +3789,7 @@ class CoreMixin:
 
 
     def _approval_env(self, chatid, chat_type, userid, force_ask=False,
-                      target_override="", slot=None):
+                      target_override="", slot=None, mode_override=""):
         """这一轮要注入给 claude 子进程的环境变量（hook 靠它找目录 + 找会话）。
 
         **闸门永远在线**（2026-11-10 起，P1-2/P1-3）：只要开了审批，群聊私聊都注入。
@@ -2690,7 +3828,10 @@ class CoreMixin:
         }
         if self.approval_allow:
             e["CC_APPROVAL_ALLOW"] = self.approval_allow
-        mode = "ask" if force_ask else self._mode_get(chatid, chat_type)
+        if mode_override:
+            mode = str(mode_override).strip().lower()
+        else:
+            mode = "ask" if force_ask else self._mode_get(chatid, chat_type)
         # 给非 Claude harness 的显式信号：Claude 的 hook 不看它，OpenCode 用它
         # 决定会话权限（窄规则 / 免卡 / 只读）。
         e["CC_MODE"] = mode
@@ -3278,6 +4419,13 @@ class CoreMixin:
             self._q.task_done()
             # 远程任务登记表跟着任务一起清（早退路径也覆盖到）。
             self._remote_forget(job.get("remote"))
+            # v2.4.0：早退/异常路径也要把本轮的 run_id 摘掉并收口其协同卡
+            _rid = job.pop("_run_id", "")
+            if _rid and hasattr(self, "_drop_run"):
+                try:
+                    self._drop_run(_rid)
+                except Exception as e:             # noqa: BLE001
+                    log.warning("[collab] 收口 run 失败 %s：%s", _rid, e)
             # 占位必须在这里收：`_do_job` 有几条**提前 return**（空消息、目录不存在），
             # 那些路径不会走到它内部的清理，占位留着就会永久显示"忙碌中"。
             with self._job_lock:
@@ -3575,19 +4723,34 @@ class CoreMixin:
             latch.start()
         keeper = None
         task_closed = False
+        peer_token_subject = ""
         try:
             cb = pump.update if pump else (rp.update if rp else None)
             # 审批环境变量只在开了审批时才传（没开就别给 runner 加无关参数）。
-            # v2.1.0：合同任务 `force_ask=True` —— 会话档位与按人免卡都不能削弱合同。
-            # 远程任务：审批必须**强制走卡**（忽略执行端会话档位与按人免卡），
-            # 且卡片落在执行端配置的 `CC_REMOTE_APPROVAL_TARGET`。
+            # v2.1.0：本地合同任务 `force_ask=True` —— 会话档位与按人免卡都不能削弱合同。
+            # v2.4.0：**远程任务按端点自己窗口的 /mode**（不再一律 force_ask）。
+            remote_mode = ""
+            remote_contract = None
+            if remote:
+                if remote.get("kind") == "contract" and isinstance(
+                        remote.get("contract"), dict):
+                    remote_contract = remote["contract"]
+                tgt = (remote.get("approval_target") or "").strip()
+                parts = tgt.split("|")
+                remote_mode = "inherit"
+                if len(parts) >= 2:
+                    try:
+                        remote_mode = self._mode_get(parts[0], int(parts[1]))
+                    except Exception:              # noqa: BLE001
+                        remote_mode = "inherit"
             aenv = self._approval_env(
                 chatid, chat_type, userid,
-                force_ask=bool(task_id) or bool(remote),
+                force_ask=bool(task_id) and not remote,
                 target_override=(remote or {}).get("approval_target", ""),
                 # 远程任务：把真正的任务槽位（合成会话）随目标一起告诉轮询器，
                 # 否则"点拒绝"停不到这个任务（2026-12-09 真机实测）。
-                slot=(chatid, chat_type) if remote else None)
+                slot=(chatid, chat_type) if remote else None,
+                mode_override=remote_mode)
             if aenv:
                 # 注入了审批环境 ≠ 真的会弹卡：hook 是挂在**这个 cwd** 的
                 # settings 里的。没有就当场报出来，别让它静默放行。
@@ -3612,10 +4775,93 @@ class CoreMixin:
                 else:
                     log.error("[task] %s 没有令牌文件 —— 闸门会拒绝它的每次工具调用",
                               task_id)
+            elif remote_contract is not None:
+                # v2.4.0：合同子任务 —— 对端桥本地签发令牌 / 动作流（能力允许时）
+                # 并如实记录 enforcement；子端审批按上面读到的端点 /mode。
+                caps = self._caps(cwd)
+                enforcement = {
+                    "harness": caps.name,
+                    "token_gate": bool(caps.token_gate),
+                    "action_log": bool(caps.action_log),
+                    "approval_gate": bool(caps.approval_gate),
+                    "mode": remote_mode or "inherit",
+                }
+                job["_peer_enforce"] = enforcement
+                subj = str(remote.get("child_id") or remote.get("task_id") or "")
+                base = self._root_dir()
+                if caps.token_gate and base and subj:
+                    try:
+                        tok = scope_token.issue(
+                            base, subj,
+                            scope=remote_contract.get("scope") or {},
+                            action_classes=["reversible"],
+                            ttl_sec=scope_token.DEFAULT_TTL)
+                        extra["CC_TASK_ID"] = subj
+                        extra["CC_SCOPE_TOKEN_FILE"] = tok["token_file"]
+                        extra["CC_SCOPE_BASE"] = base
+                        peer_token_subject = subj
+                        keeper = scope_token.Keeper(base, subj,
+                                                    log_fn=log.info).start()
+                        log.info("[collab] 对端本地令牌已签发 child=%s", subj)
+                    except Exception as e:         # noqa: BLE001
+                        log.error("[collab] 对端本地令牌签发失败 %s：%s", subj, e)
+                elif not caps.token_gate:
+                    log.info("[collab] 子任务 child=%s 的 harness(%s) 无令牌闸门 ⇒ "
+                             "enforcement 如实标注为无", subj, caps.name)
+                if caps.action_log:
+                    alog = self._action_log_path(subj)
+                    if alog:
+                        extra["CC_ACTION_LOG"] = alog
+            # v2.4.0：把 run_id / agentctl 路径注入每一个执行 Agent（含远程子任务）
+            run_parent = task_id or light_id or str(
+                (remote or {}).get("child_id") or (remote or {}).get("task_id") or "")
+            run_id = self._register_run({
+                "chatid": chatid, "chat_type": chat_type, "userid": userid,
+                "parent_id": run_parent, "task_id": task_id or "",
+                "cwd": cwd,
+                "contract_doc": task_doc if task_id else None,
+                "mode": self._mode_get(chatid, chat_type) if not remote else (
+                    remote_mode or "inherit"),
+                "remote": bool(remote),
+            })
+            job["_run_id"] = run_id
+            extra["CC_RUN_ID"] = run_id
+            extra["CC_AGENTCTL"] = self._agentctl_path()
             kw = {"on_progress": cb}
             if extra:
                 kw["extra_env"] = extra
-            res = runner.run(text, session_id, cwd, **kw)
+            # 给执行 Agent 一句工具说明（为什么放 prompt 里而不是只靠 env：
+            # OpenCode 是常驻 server，extra_env 到不了它的 Bash 子进程；各 harness
+            # 统一追加，请求原文仍完整保留在前面）。
+            run_text = text
+            _ctl = extra.get("CC_AGENTCTL") or ""
+            if _ctl and not remote:
+                run_text = text + (
+                    "\n\n[系统提示·协同工具] 需要把子任务交给其它端点或先只读探测时，"
+                    "可用 AO 提供的命令行工具（仅在需要时使用）：\n"
+                    "  python \"%s\" endpoints\n"
+                    "  python \"%s\" probe --endpoint <端点id> --text \"<只读问题>\"\n"
+                    "  python \"%s\" delegate --to <端点id> --text \"<派活内容>\"\n"
+                    "delegate 会在聊天窗口弹一次必须确认的选择卡，由人选择后才派发。\n"
+                    "若协同结果明确标注「用户改选了端点」，最终回复必须按实际执行端点如实说明，"
+                    "不要沿用原拟端点。\n"
+                    "若 delegate 返回「不在冻结的合同范围 scope.endpoints 内」，说明本合同"
+                    "未授权该端点：不要改用本机 Bash/SSH 绕过，直接向用户说明（可建议重新 "
+                    "/task 把目标端点写进范围）。\n"
+                    "probe 只用于快速只读探测/查少量事实（默认 60 秒）：--text 要短而具体，"
+                    "不要要求对端遍历或总结整个项目/仓库。Claude 端只读模式禁 Bash，"
+                    "别让它跑 ls/find 等命令（可用“列出工作区路径与一级条目”这类表述，"
+                    "对端会用 Glob 完成）。"
+                    % (_ctl, _ctl, _ctl))
+            if remote:
+                # 「开工」事件：accept 是入队受理，started 才是真的开始跑
+                try:
+                    self.bus.publish(remote.get("from") or "", "started",
+                                     task_id=remote.get("task_id") or "",
+                                     body={"started_at": time.time()})
+                except Exception:                  # noqa: BLE001
+                    pass
+            res = runner.run(run_text, session_id, cwd, **kw)
             note = ""
             # resume 失效（会话文件被清理/损坏）⇒ 新建并在回复里说明，不静默失忆。
             #
@@ -3630,7 +4876,7 @@ class CoreMixin:
                 retry_ok, why = safe_to_retry_resume(res)
                 if retry_ok:
                     log.warning("[run] resume 失败，改新建会话重跑")
-                    res = runner.run(text, None, cwd, **kw)
+                    res = runner.run(run_text, None, cwd, **kw)
                     note = "> ⚠️ 上一轮的会话已失效，已为你新建会话（所以这轮不记得之前的内容）。\n\n"
                 else:
                     # 不能重跑：宁可让用户核实，也不冒重复副作用的风险
@@ -3649,6 +4895,50 @@ class CoreMixin:
                 rp.close()
                 rp = None
             light_status = task_flow.task_status_from_run(res)
+            # v2.4.0：合同子任务由**对端桥**在本地求值属于本端点的判据（不是 harness）。
+            if remote is not None and remote_contract is not None:
+                try:
+                    ep = self.endpoint or ""
+                    items = remote_contract.get("items") or []
+                    if not ep and items:
+                        ep = str(items[0].get("endpoint") or "")
+                    results, evidence = criteria.evaluate(
+                        {"scope": remote_contract.get("scope") or {},
+                         "items": items}, base=cwd, endpoint=ep)
+                    ev_out = []
+                    for e in evidence:
+                        row = dict(e)
+                        p = row.get("path") or ""
+                        try:
+                            if p and os.path.isfile(p):
+                                row["sha256"] = criteria.sha256_file(p)
+                        except Exception:          # noqa: BLE001
+                            pass
+                        ev_out.append(row)
+                    job["_peer_eval"] = {
+                        "criteria_hash": remote_contract.get("criteria_hash") or "",
+                        "endpoint": ep, "results": results,
+                        "evidence": ev_out,
+                        "enforcement": job.get("_peer_enforce") or {},
+                    }
+                    if light_id:
+                        try:
+                            light_led.add_event(light_id, "peer_evaluated", {
+                                "child_id": remote.get("child_id"),
+                                "parent_task_id": remote.get("parent_task_id"),
+                                "criteria_hash": remote_contract.get("criteria_hash"),
+                                "n": len(results)})
+                        except Exception:          # noqa: BLE001
+                            pass
+                except Exception as e:             # noqa: BLE001
+                    log.error("[collab] 对端判据求值失败：%s", e)
+                    job["_peer_eval"] = {
+                        "criteria_hash": remote_contract.get("criteria_hash") or "",
+                        "endpoint": self.endpoint or "",
+                        "results": [], "evidence": [],
+                        "error": "%s: %s" % (type(e).__name__, e),
+                        "enforcement": job.get("_peer_enforce") or {},
+                    }
             self._report(job, res, cwd, session_id, note, st)
             # 合同任务：**桥**求值 + 发判据回执（放在正文之后，别抢正文的位置）。
             if task_id and task_doc:
@@ -3676,6 +4966,15 @@ class CoreMixin:
                     scope_token.revoke_task(_base, task_id)
                 except Exception as e:             # noqa: BLE001
                     log.error("[token] 任务异常收尾时吊销失败 %s：%s", task_id, e)
+            if peer_token_subject and _base:
+                try:
+                    scope_token.revoke_task(_base, peer_token_subject)
+                    log.info("[token] 吊销对端子任务令牌 %s（任务结束）",
+                             peer_token_subject)
+                except Exception as e:             # noqa: BLE001
+                    log.error("[token] 吊销对端子任务令牌失败 %s：%s",
+                              peer_token_subject, e)
+            self._drop_run(job.pop("_run_id", ""))
             if pump:
                 # 异常路径也必须收口，否则它会在 `_worker` 那条兜底推送之后继续发帧
                 pump.close()
@@ -3865,6 +5164,24 @@ class CoreMixin:
 
         # —— 控制指令：**在回调线程里立即处理**，否则 /stop 会排在正在跑的任务后面 ——
         lowered = text.strip().lower()
+        # v2.4.0：协同卡「自定义」等待期的下一条文本 → 回给 Agent（A 方案，不授权）
+        with (self._collab_lock if hasattr(self, "_collab_lock") else
+              threading.Lock()):
+            _pc = getattr(self, "_pending_custom", {})
+            _waiting_custom = (chatid, chat_type) in _pc
+        if _waiting_custom:
+            if msgtype == "text" and text.strip() and not lowered.startswith("/"):
+                if self._consume_custom_reply(chatid, chat_type, userid, text):
+                    self.plat_reply(
+                        response_url,
+                        "✅ 已收到你的自定义想法，已回给 Agent 调整草案；本次没有派发。")
+                    return
+            else:
+                with self._collab_lock:
+                    _cid = self._pending_custom.get((chatid, chat_type))
+                if _cid:
+                    self._collab_resolve(_cid, "reject",
+                                         reason="用户改为其它输入/命令")
 
         if lowered in ("/new", "/stop", "/status"):
             self._handle_control(lowered, chatid, chat_type, userid, response_url)
@@ -4066,6 +5383,11 @@ class CoreMixin:
         if key == "approve_done":
             # 更新后的卡片若带着这个"已处理"按钮（降级形态），点了什么都别做
             log.info("[card] 已处理卡片的按钮被点，忽略")
+            return
+        if key.startswith("collab_"):
+            self._on_collab_card_action(
+                key, userid, chatid, chat_type, act.get("task_id") or "",
+                act.get("reply_token") or "")
             return
         if key in ("approve_ok", "approve_no"):
             rid = act.get("task_id") or ""

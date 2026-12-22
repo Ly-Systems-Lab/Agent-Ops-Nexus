@@ -81,13 +81,27 @@ def pid_alive(pid):
             return True
     try:
         os.kill(n, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except Exception:                              # noqa: BLE001
         return True
+    # Linux：已被杀、但父进程还没 wait 的 zombie 对 kill(0) 仍返回成功。
+    # /proc/<pid>/stat 的 state 为 Z（或 X）就是已经死了；读不到 proc 时保守按活着。
+    if os.path.isdir("/proc"):
+        try:
+            with open("/proc/%d/stat" % n, "r", encoding="utf-8",
+                      errors="replace") as f:
+                stat = f.read()
+            rp = stat.rfind(")")
+            if rp != -1 and stat[rp + 2:rp + 3] in ("Z", "X"):
+                return False
+        except FileNotFoundError:
+            return False
+        except Exception:                          # noqa: BLE001
+            pass
+    return True
 
 
 def kill_pid(pid, timeout=5.0):

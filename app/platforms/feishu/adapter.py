@@ -37,6 +37,14 @@ class FeishuPlatformMixin:
     def plat_approval_update_card(self, reply_token, req, allow, userid):
         return self._approval_update_card(reply_token, req, allow, userid)
 
+
+    # v2.4.0：跨端点协同选择卡
+    def plat_collab_card(self, req):
+        return self._collab_card(req)
+
+    def plat_collab_update_card(self, reply_token, req, choice, userid):
+        return self._collab_update_card(reply_token, req, choice, userid)
+
     # ② 一个气泡装下 ack 与正文（飞书是 CardKit 流式卡片）
     #    ⚠️ 契约允许返回 None ⇒ 内核退回 `plat_send_chunks`。
     #    这里只有"没有 message_id"时才返回 None（连建卡都不知道回给谁）。

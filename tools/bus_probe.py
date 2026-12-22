@@ -44,13 +44,13 @@ def _print_env(env):
 
 def selftest():
     print("== 信封 ==")
-    env = make_envelope("hello", "win", "pi", body={"device": "win"})
+    env = make_envelope("hello", "win/claude", "pi/claude", body={"device": "win"})
     raw = encode(env)
     back = decode(raw)
     print("  encode/decode:", "OK" if back["id"] == env["id"] else "FAIL")
-    env2 = make_envelope("request", "win", "pi", task_id="rt-1",
+    env2 = make_envelope("request", "win/claude", "pi/claude", task_id="rt-1",
                          body={"text": "你好"})
-    v, why = validate_envelope(decode(encode(env2)), "pi", ["win"])
+    v, why = validate_envelope(decode(encode(env2)), "pi/claude", ["win/claude"])
     print("  validate:", "OK" if v else "FAIL " + why)
     print("== 分片 ==")
     txt = "你好世界" * 100
@@ -74,6 +74,10 @@ def main():
     ap.add_argument("--peer", default="")
     ap.add_argument("--wait", type=float, default=10.0)
     ap.add_argument("--device", default=cfg("CC_DEVICE_ID"))
+    ap.add_argument("--agent", default=cfg("CC_AGENT_NAME"),
+                    help="端点 agent 名（留空默认 claude）；也可用 --endpoint 直接给 device/agent")
+    ap.add_argument("--endpoint", default="",
+                    help="本端端点 id（device/agent）；给了就覆盖 --device/--agent")
     ap.add_argument("--host", default=cfg("CC_BUS_HOST"))
     ap.add_argument("--port", type=int, default=cfg_int("CC_BUS_PORT", 8883))
     ap.add_argument("--user", default=cfg("CC_BUS_USER"))
@@ -96,7 +100,11 @@ def main():
     peers = [x.strip() for x in (cfg("CC_BUS_PEERS") or "").split(",") if x.strip()]
     if args.peer:
         peers = sorted(set(peers + [args.peer]))
-    problem = config_problem(args.device, args.host, peers, args.port,
+    endpoint = (args.endpoint or "").strip()
+    if not endpoint:
+        agent = (args.agent or "claude").strip()
+        endpoint = "%s/%s" % ((args.device or "").strip(), agent)
+    problem = config_problem(endpoint, args.host, peers, args.port,
                              ca=args.ca, cert=args.cert, keyfile=args.keyfile)
     if problem:
         print("配置不完整：" + problem, file=sys.stderr)
@@ -116,7 +124,7 @@ def main():
             bus.publish(env["from"], "hello", body=bus.hello_body(ack=True))
 
     bus = BusClient(
-        device_id=args.device, peers=peers, host=args.host, port=args.port,
+        endpoint=endpoint, peers=peers, host=args.host, port=args.port,
         user=args.user, password=args.password, ca=args.ca, cert=args.cert,
         keyfile=args.keyfile, qos=args.qos, heartbeat_sec=args.heartbeat,
         max_bytes=args.max_bytes, on_envelope=on_env)

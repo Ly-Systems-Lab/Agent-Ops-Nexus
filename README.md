@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" title="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2E7D32?style=flat-square"></a>
-  <a href="../../releases"><img alt="Version 2.3.1" title="最新发行版：v2.3.1" src="https://img.shields.io/badge/version-2.3.1-0A7EA4?style=flat-square"></a>
+  <a href="../../releases"><img alt="Version 2.4.0" title="最新发行版：v2.4.0" src="https://img.shields.io/badge/version-2.4.0-0A7EA4?style=flat-square"></a>
   <a href="platforms/README.md"><img alt="Platforms: 3" title="聊天平台：企业微信 / 飞书 / Slack（均已真机验收）" src="https://img.shields.io/badge/platforms-3-4B67B4?style=flat-square"></a>
   <a href="docs/field-reports/README.md"><img alt="Agent-agnostic" title="Agent-agnostic：已实测 Claude Code / Codex / OpenCode / DSH / Hermes / OpenClaw / Bit（含不同设备 / 系统）" src="https://img.shields.io/badge/agent--agnostic-plug--in-4B67B4?style=flat-square"></a>
   <a href="docs/claude-code-wecom-guide.md"><img alt="Docs: human + AI agent" title="接入指南：人 + AI Agent 双读者" src="https://img.shields.io/badge/docs-human%20%2B%20AI%20agent-6A1B9A?style=flat-square"></a>
@@ -164,12 +164,18 @@ cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、AN
 | **审批卡片** | `Bash`/`Write`/`Edit` 先发「允许 / 拒绝」，点了才执行；只读直放。**仅全自动档位下有效**；开启后群聊 + 私聊都挂卡，**免不免卡按发消息的人**（`CC_APPROVAL_AUTO_USERS`） |
 | 常驻 | 登录自启、单实例、看门狗自愈、日志保留 14 天、运行期间不睡眠 |
 | 企业能力 | 邮件 / 文档 / 表格 / 日程 / 会议 / 待办 / 微盘 / 通讯录 / 读 7 天群历史 —— **由官方 `wecom-cli` 提供**，本仓零代码接入 |
-| 👥 ⇄ 👥 **跨设备派活（v2.2.0）** | `/to <设备> <内容>` 把**普通任务**交给另一台桥执行，进度与结果回到本窗口；`/devices` 看谁在线；执行端**强制弹审批卡**、卡在它自己的窗口；`/stop` 可远程停。两端要接同一个 MQTT broker（mTLS + 逐主题 ACL，见教程 §6.13）。**合同任务不跨设备**（M2）；离线不排队、明确超时 |
+| 🕸️ **跨端点协同（v2.4.0）** | 端点 = `设备/agent`（同一台 Pi 可同时挂 `pi/claude` 与 `pi/opencode`）。执行 Agent 可先**只读探测** → 起草协同草案 → 弹出**必然确认的选择卡**（单选端点 / 自定义 / 拒绝；每次新草案都弹，**仅本次**有效）→ 交给对端 Agent；`/task` 合同任务的确认卡即协同授权，属于远端的判据由**对端桥**在本机求值并回传，`/stop` 跨端点传播。两端执行各按自己窗口的 `/mode`；`/to <端点> <内容>` 仍可人工直接派活。需同一 MQTT broker（客户端证书按设备分 + 每端点独立账号/ACL，信封 v2，见教程 §6.13） |
 | 设备总线 | MQTT / HTTP 控端侧设备 —— **在数据面那个仓**（[`Agent-Ops-Edge-Hub`](https://github.com/Ly-Systems-Lab/Agent-Ops-Edge-Hub)），不在本仓库 |
 | 多 Agent 同群 | 多个机器人同处一群、`@` 谁谁干活、互不串台 —— **形态成立**（已在同一群里用过） |
 
 > 📊 **上下文回显：AO 控制面的通用能力，不是某个 Agent 的格式**
 > 真实数值（本轮 used / 上下文窗口）由具体 harness / 接入的 Agent 按自己的环境上报，**开关与默认模板由 AO 统一管**；默认就是 `📊 上下文 x% (m/n)`。文案可以按你的平台/口味自定义 —— `⚡ 活力值 x%`、`🧠 记忆装载 x%`，甚至 DSH 大肥鱼写成 `🐟 鱼力值 x%` 都行：模板只在 `app/core/context_footer.py` 一处（不提供 `.env` 配置项），想换风格让你的 Agent 改那一处即可。企微实测有一个观感差异：带上下文回显时气泡下方不会显示平台自带的「内容由AI生成」提示，用 `CC_SHOW_USAGE=0` 关掉回显后该提示会出现（其他平台不一定一样）。
+
+> 🕸️ **跨端点协同：AO 只管「空白区」**
+> 从「Agent 起草协同草案 → 强制选择卡（单选端点 / 自定义 / 拒绝）→ 派发 → 对端接受 → 开工」以及结果收口，由 AO 强制留痕、可核、可随时 `/stop`；两端各自的执行都是日常任务，按自己窗口的 `/mode`。合同 `/task` 的确认卡本身就是授权，执行期间不再逐次弹卡；属于远端的判据由**对端桥**在本机求值，不靠 harness 自评。
+
+> 🔌 **与 SSH 互补，不是替代**
+> SSH 适合日常登录、运维与传文件；AO 多提供一条**不依赖 SSH 会话**、经聊天平台且带留痕的 Agent 入口。已实测：在 Pi 上关闭 SSH 后，用 `/task` 合同委托 `pi/claude` 执行 `systemctl start ssh` 把 SSH 恢复（`active` / `enabled`）。网络切换或手机热点导致 IP 变化时，只要对端桥仍在线，直接一句话让对端 Agent 报告当前 IP 或调整 IP/网络，再接回 SSH —— Pi 无需接屏幕或网线（跨设备 MQTT 协同本身仍要求 broker 地址可达）。
 
 **关于「物理世界」这一半**：端侧设备（**能联网** + **可编程**即可接入，可参考 P4 面板 / C3 小电视）已经接在同一条设备总线上，
 它们**本身就是群成员、可以被 `@`**。接法与实测数据在数据面那个仓的

@@ -92,6 +92,25 @@ def test_build_doc():
          "machine_check": {"kind": "manual", "question": "?"}}]})
     check("缺省字段有兜底", d2["scope"]["dirs"] == []
           and d2["action_class"]["max"] == "reversible")
+    # 2026-12-23 真机：模型给 6 条 manual 都标了远端 endpoint ⇒ 同类错误
+    # 必须聚合为一条（不能重复 6 遍），且仍明确写出 manual 不能带 endpoint。
+    try:
+        task_flow.build_doc(
+            tid, "a" * 64,
+            draft([
+                {"id": "c1", "title": "t1", "weight": "required",
+                 "endpoint": "pi/claude",
+                 "machine_check": {"kind": "manual", "question": "q1"}},
+                {"id": "c2", "title": "t2", "weight": "required",
+                 "endpoint": "pi/claude",
+                 "machine_check": {"kind": "manual", "question": "q2"}},
+            ], scope={"dirs": [], "endpoints": ["pi/claude"], "deny": []}))
+        check("manual+endpoint 被拒", False)
+    except C.CriteriaError as e:
+        msg = str(e)
+        check("manual+endpoint 错误聚合为一条且列出 id",
+              msg.count("manual 判据不能带远端 endpoint") == 1
+              and "c1" in msg and "c2" in msg, msg)
 
 
 def test_texts():
@@ -110,6 +129,8 @@ def test_texts():
               "1", "2", "3", "冻结", "required", "advisory", "c1", "c3"):
         check("确认清单含 %r" % s, s in t)
     check("确认清单不写 command_exit", "command_exit" not in t)
+    check("没有 scope.endpoints 时明确提示不授权远端委托",
+          "协同端点：无（本任务不授权任何远端委托）" in t)
 
     results = [
         {"id": "c1", "title": "只改了 src/", "weight": "required",
@@ -126,6 +147,18 @@ def test_texts():
     check("required 未过醒目标出", "🔴" in r and "required" in r)
     r2 = task_flow.format_receipt_text(doc, [results[1]])
     check("全部通过时不说有未过", "🔴" not in r2 and "required 全部通过" in r2)
+    r_enf = task_flow.format_receipt_text(
+        doc, [results[1]], "t-1",
+        enforcements=[{"endpoint": "pi/opencode",
+                       "enforcement": {"harness": "opencode",
+                                       "token_gate": False,
+                                       "action_log": False,
+                                       "approval_gate": True,
+                                       "mode": "auto"}}])
+    check("回执列出远端执行约束（无令牌闸门/动作流不美化）",
+          "远端执行约束" in r_enf and "`pi/opencode`" in r_enf
+          and "令牌闸门=无" in r_enf and "动作流=无" in r_enf
+          and "审批闸门=有" in r_enf and "审批模式=auto" in r_enf, r_enf)
 
     # unknown ≠ fail：机器判不了 / 人还没答，不许写成"未过"。
     unknown_req = [{"id": "c2", "title": "测试跑过", "weight": "required",
@@ -173,6 +206,15 @@ def test_prompt():
     check("带用户原话", "把 README 的标题改掉" in p)
     check("点名六种检查、否定 command_exit", "path_exists" in p and "command_exit" in p)
     check("点明 Glob 是升序（顺序不是语义）", "升序" in p and "Glob" in p)
+    check("写明 manual 禁止带远端 endpoint、只对机器判据填",
+          "判据禁止携带 `endpoint`" in p
+          and "必须省略 `endpoint` 字段" in p
+          and "只用于远端可机器求值的" in p
+          and "远端机器上的绝对路径" in p)
+    check("写明 scope.endpoints 是授权范围、全 manual 也要填",
+          "scope.endpoints` 是**本合同授权可委托的远端端点列表**" in p
+          and "即使所有判据都是" in p and "也必须把该" in p
+          and "`\"pi/claude\"`" in p and "`\"pi/opencode\"`" in p)
     p2 = task_flow.build_prompt("x", note="范围再窄一点")
     check("重拟时带意见", "范围再窄一点" in p2)
 

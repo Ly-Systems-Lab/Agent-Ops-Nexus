@@ -53,14 +53,38 @@ PLAN_PROMPT = """你在**合同起草**阶段：只做只读调查，然后给�
 
 JSON 形状：
 {{
-  "scope": {{"dirs": ["..."], "devices": [], "deny": []}},
+  "scope": {{"dirs": ["..."], "endpoints": [], "deny": []}},
   "budget": {{"max_seconds": 900, "max_tool_calls": 200}},
   "action_class": {{"max": "reversible", "irreversible_requires": "human"}},
   "items": [
     {{"id": "c1", "title": "一句话给人看", "weight": "required",
+      "endpoint": "（仅机器判据可填：远端端点 id，如 pi/opencode；manual 必须省略；省略=本机）",
       "machine_check": {{"kind": "...", "...": "..."}}}}
   ]
 }}
+
+关于远端协同（重要）：
+- `scope.endpoints` 是**本合同授权可委托的远端端点列表**，必须从用户原话和
+  下方在线端点列表确定：用户说“让 pi 侧的 claude code …” ⇒ 写 `"pi/claude"`；
+  “pi 侧的 opencode …” ⇒ 写 `"pi/opencode"`；多个就都写。**即使所有判据都是
+  `manual`（没有任何远端机器判据），只要用户要求在远端端点执行，也必须把该
+  端点写进 `scope.endpoints`**；否则执行期 `delegate` 会被合同范围拒绝
+  （“允许：无”）。纯本机任务才留空 `[]`。
+- 区分两个字段：`scope.endpoints` 决定“授权哪些端点可以接活”；判据项的
+  `endpoint` 只决定“这一条机器判据由哪个远端桥求值”（只用于远端可机器求值的
+  判据：path_exists / path_absent / file_contains / git_diff_within /
+  artifact_hash），该端点必须同时写进 `scope.endpoints`；检查里的路径要写
+  **远端机器上的绝对路径**（例如 `/home/<user>/LSWJ/xxx.md`）。
+- ⚠️ **`manual` 判据禁止携带 `endpoint`**：人工判定始终留在主端（人来
+  `/verdict`），写 manual 时**必须省略 `endpoint` 字段**；否则整份草案会被
+  校验拒绝、无法冻结。即使任务是在远端机器上执行，`manual` 也不要加
+  endpoint。
+- 如果环境提供了只读探测工具（环境变量 CC_AGENTCTL 指向的脚本），可以对端点
+  调用 `probe` 去只读查看远端文件、或让对端起草本机判据 JSON；探测是只读的。
+  probe 默认只给 60 秒：问题要短而具体，不要要求对端遍历/总结整个项目；
+  Claude 端只读模式禁 Bash，避免让它跑 ls/find（用 Glob/Grep/Read 能完成的问题）。
+  不要尝试其它 Bash 命令。
+{endpoints}
 
 用户的原话（必须原样对待，不要改写它）：
 ---
@@ -69,12 +93,30 @@ JSON 形状：
 {note}"""
 
 
-def build_prompt(request, note=""):
+def build_prompt(request, note="", endpoints=None):
     note_txt = ""
     if note:
         note_txt = ("\n用户对上一版判据的意见（据此调整，但仍不许扩大范围）：\n---\n%s\n---\n"
                     % note)
-    return PLAN_PROMPT.format(turns=PLAN_MAX_TURNS, request=request, note=note_txt)
+    ep_txt = ""
+    if endpoints:
+        lines = ["\n可用端点（发 `probe` 时用）："]
+        for ep in endpoints:
+            if isinstance(ep, dict):
+                ep_id = ep.get("endpoint") or "?"
+                flags = []
+                if ep.get("online"):
+                    flags.append("在线")
+                if ep.get("probe_ok"):
+                    flags.append("可探测")
+                if ep.get("harness"):
+                    flags.append(str(ep["harness"]))
+                lines.append("- %s（%s）" % (ep_id, " · ".join(flags) or "—"))
+            else:
+                lines.append("- %s" % ep)
+        ep_txt = "\n".join(lines) + "\n"
+    return PLAN_PROMPT.format(turns=PLAN_MAX_TURNS, request=request,
+                              note=note_txt, endpoints=ep_txt)
 
 
 def extract_json(text):
@@ -122,7 +164,7 @@ def build_doc(task_id, request_sha256, draft):
         "schema": C.SCHEMA,
         "task_id": task_id,
         "request_sha256": request_sha256,
-        "scope": draft.get("scope") or {"dirs": [], "devices": [], "deny": []},
+        "scope": draft.get("scope") or {"dirs": [], "endpoints": [], "deny": []},
         "budget": draft.get("budget") or {"max_seconds": 900, "max_tool_calls": 200},
         "action_class": draft.get("action_class")
         or {"max": "reversible", "irreversible_requires": "human"},
@@ -157,6 +199,11 @@ def format_confirm_text(doc, ttl_sec=CONFIRM_TTL_SEC):
     ac = (doc.get("action_class") or {}).get("max") or "reversible"
     lines = ["📋 **判据草案**（已起草，等待你确认）", ""]
     lines.append("范围：%s" % ("、".join(scope.get("dirs") or []) or "（未限定）"))
+    eps = scope.get("endpoints") or []
+    if eps:
+        lines.append("协同端点：%s" % "、".join(eps))
+    else:
+        lines.append("协同端点：无（本任务不授权任何远端委托）")
     if scope.get("deny"):
         lines.append("禁止触碰：%s" % "、".join(scope["deny"]))
     if budget:
@@ -167,9 +214,11 @@ def format_confirm_text(doc, ttl_sec=CONFIRM_TTL_SEC):
     lines.append("")
     for i, it in enumerate(doc.get("items") or [], 1):
         mark = "required" if it.get("weight") == "required" else "advisory"
+        ep = str(it.get("endpoint") or "").strip()
+        ep_tag = ("（在 `%s` 判）" % ep) if ep else ""
         # 带上 id：后面 `/verdict` 要用它，别让人对着标题猜。
-        lines.append("%d. [%s] `%s` %s" % (i, mark, it.get("id") or "?",
-                                           it.get("title") or ""))
+        lines.append("%d. [%s] `%s` %s%s" % (i, mark, it.get("id") or "?",
+                                              it.get("title") or "", ep_tag))
         lines.append("   %s" % _check_desc(it.get("machine_check")))
     n_manual = sum(1 for it in (doc.get("items") or [])
                    if ((it.get("machine_check") or {}).get("kind") == "manual"))
@@ -204,9 +253,13 @@ def tally_required(results):
                            if r.get("verdict") not in ("pass", "fail"))}
 
 
-def format_receipt_text(doc, results, task_id="", note=""):
+def format_receipt_text(doc, results, task_id="", note="", enforcements=None):
     """跑完的回执。required **未过** / **待人工判定** / **默认通过**分开写，
-    证据与结论同屏。"""
+    证据与结论同屏。
+
+    `enforcements`：[{"endpoint": "...", "enforcement": {...}}]（对端桥上报的
+    执行约束能力位）；有则在回执里如实列出（如 OpenCode 无令牌闸门/动作流）。
+    """
     results = results or []
     t = tally_required(results)
     lines = ["🧾 **判据回执**" + ("（%s）" % task_id if task_id else "")]
@@ -224,13 +277,19 @@ def format_receipt_text(doc, results, task_id="", note=""):
             label = v if v in ("pass", "fail") else "%s（待人工判定）" % (v or "unknown")
             mark = icon.get(v, "❔")
         # id 必须出现在回执里：`/verdict` 只认 id（标题是给人看的，id 是给命令用的）。
-        lines.append("%s [%s] `%s` %s —— %s"
+        ep = str(r.get("endpoint") or "").strip()
+        ep_tag = ("（在 `%s` 判）" % ep) if ep else ""
+        lines.append("%s [%s] `%s` %s%s —— %s"
                      % (mark, weight, r.get("id") or "?",
-                        r.get("title") or "", label))
+                        r.get("title") or "", ep_tag, label))
         if r.get("detail"):
             lines.append("    %s" % r["detail"])
         if r.get("evidence_ref"):
             lines.append("    证据：%s" % r["evidence_ref"])
+    enf_lines = _format_enforcements(enforcements)
+    if enf_lines:
+        lines.append("")
+        lines.extend(enf_lines)
     lines.append("")
     if t["fail"]:
         lines.append("🔴 **有 %d 条 required 未过** —— 别只看任务跑完了，"
@@ -251,6 +310,31 @@ def format_receipt_text(doc, results, task_id="", note=""):
             lines.append("✅ required 全部通过（advisory 与 unknown 见上）。")
     lines.append("> 结论由桥按**冻结时**的判据计算，不是 Agent 自己说的。")
     return "\n".join(lines)
+
+
+def _format_enforcements(enforcements):
+    """把远端 execution enforcement 渲染成回执里的几行（如实、不美化）。"""
+    if not isinstance(enforcements, (list, tuple)) or not enforcements:
+        return []
+    lines = ["🔒 **远端执行约束（enforcement）**："]
+    for row in enforcements:
+        if not isinstance(row, dict):
+            continue
+        ep = str(row.get("endpoint") or "").strip()
+        enf = row.get("enforcement")
+        if not ep or not isinstance(enf, dict):
+            continue
+        parts = []
+        if enf.get("harness"):
+            parts.append("harness=%s" % enf["harness"])
+        parts.append("令牌闸门=%s" % ("有" if enf.get("token_gate")
+                                    else "无（不能强制中途吊销）"))
+        parts.append("动作流=%s" % ("有" if enf.get("action_log") else "无"))
+        parts.append("审批闸门=%s" % ("有" if enf.get("approval_gate") else "无"))
+        if enf.get("mode"):
+            parts.append("审批模式=%s" % enf["mode"])
+        lines.append("- `%s`：%s" % (ep, "，".join(parts)))
+    return lines if len(lines) > 1 else []
 
 
 def format_verdict_ack(task_id, item_id, verdict, title="", reason="", tally=None,

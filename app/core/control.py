@@ -90,6 +90,48 @@ def wait_done(base, cid, timeout):
     return None
 
 
+# ---------------- v2.4.0：异步命令的**结果文件**（agentctl 用） ----------------
+# 控制循环本身不能被长任务堵住（`/stop` 也走这条线）：`agent_probe` /
+# `agent_delegate` 的 handler 只起 worker 线程、立刻回执；真正的结果由 worker
+# 写到 `runs/<req_id>.json`，CLI 等这个文件。
+def runs_dir(base):
+    return os.path.join(base, "runs")
+
+
+def _safe_req_id(req_id):
+    s = str(req_id or "").strip()
+    if not s or any(c not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-" for c in s):
+        raise ValueError("非法 req_id：%r" % (req_id,))
+    return s
+
+
+def run_result_path(base, req_id):
+    return os.path.join(runs_dir(base), _safe_req_id(req_id) + ".json")
+
+
+def write_result(base, req_id, obj):
+    p = run_result_path(base, req_id)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    _atomic_write(p, obj)
+    return p
+
+
+def wait_result(base, req_id, timeout):
+    """等 `runs/<req_id>.json` 出现；超时返回 None（**结果未知，不是失败**）。"""
+    p = run_result_path(base, req_id)
+    deadline = time.time() + max(0.0, float(timeout))
+    while time.time() < deadline:
+        try:
+            with open(p, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:                      # noqa: BLE001
+            log.debug("[control] 结果文件读不出来（%s），继续等", e)
+        time.sleep(0.2)
+    return None
+
+
 # ---------------- 消费端（桥里跑） ----------------
 
 class ControlInbox:

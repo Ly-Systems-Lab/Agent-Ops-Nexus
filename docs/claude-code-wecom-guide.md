@@ -1229,44 +1229,81 @@ CC_CWD_DM=C:\work\my-workspace
 
 ---
 
-### 👥 ⇄ 👥 6.13 跨设备派活：`/to`（v2.2.0）
+### 🕸️ 6.13 跨端点协同：`设备/agent` 端点、Agent 委托与合同委托（v2.4.0）
 
-一句话：**入口只有一个，任务可以落到另一台机器上执行。**
-在 A 端发 `/to <设备名> <内容>`，请求经 MQTT 送到对端桥，由对端调它**自己的**
-Claude Code 执行；进度和结果回到 A 端这条消息的气泡里。
+一句话：**端点 = `设备/agent`；执行 Agent 可以把子任务交给另一个端点，AO 只管并留痕
+「草案 → 人工确认 → 派发 → 对端接受 → 开工」这段空白区；两端执行各按自己窗口的 `/mode`。**
 
 | 项 | 行为 |
 |---|---|
-| 用法 | `/to pi 看看 ~/notes 下有什么` · `/devices` 看谁在线 |
-| 执行 | 对端用自己的工作目录、自己的 harness、自己的会话槽位 |
-| 审批 | **对端强制弹卡**（无视它的 `/mode` 与按人免卡）；卡落在**对端自己的聊天窗口** |
-| 结果 | 只走总线回传，**对端聊天窗口不刷屏**（只有审批卡） |
-| 停止 | 在 A 端 `/stop` ⇒ 发给对端，杀掉它的任务进程树并收口没点的卡 |
-| 离线 | **不排队**：`CC_REMOTE_TIMEOUT_SEC` 内没结果就发 stop 并回「超时」 |
+| 端点 | `CC_DEVICE_ID` + `CC_AGENT_NAME`（默认 = harness 名）组成端点 id，如 `win/claude`、`pi/claude`、`pi/opencode`。**同一台 Pi 可同时挂 CC 与 OpenCode**：各自独立桥进程 / 机器人 / 会话 / 总线账号与收件箱 |
+| 收件箱 / ACL | 主题 `hub/agent/<device>/<agent>/in`；每个端点独立 MQTT 账号/密码 + ACL（客户端证书按设备分），只读自己的 in、只写被允许的对端 in（不给通配） |
+| `/devices` | 按设备分组列端点及在线 / 审批 / 探测 / 合同能力位 |
+| 人工派活 | `/to <端点> <内容>`（如 `/to pi/opencode 看看 ~/notes`）；`/devices` 看在线端点。执行端按**它自己窗口的 `/mode`**（`auto` 不弹卡、`ask` 弹卡、`readonly` 只读） |
+| Agent 委托（普通会话） | 执行 Agent 用 `tools/agentctl.py`：`endpoints` 列端点 → `probe` 只读探测 → `delegate --to <端点> --text "…"` 交协同草案。**每份新草案都强制弹一次选择卡**（无视 `/mode`）：单选端点 / 自定义 / 拒绝；授权**仅本次**（这条子任务收口即失效）；选端点后派发，`/stop` 可跨端点停 |
+| 自定义（A） | 点「自定义」后用户回复的一段话会**原样回给 Agent**（不算授权、不派发）；Agent 调整草案后重新提交 = 新草案 = 再弹卡 |
+| 只读探测 | `probe` 是只读 plan-only 操作：不弹卡、不需事先同意、有轮数与超时上限并留痕；端点须宣告 `probe_ok`（不能保证强制只读的 harness 会被拒绝） |
+| 合同委托（`/task`） | 起草阶段主端本地只读 + 可对远端 `probe`/子起草；确认卡列出 `scope.endpoints` 即**授权**冻结端点，执行期间 `delegate` **不再逐次弹协同卡**；远端判据由**对端桥**在本机求值回传（不是 harness 自评）；子 harness 当普通任务跑、按自己的 `/mode`，OpenCode 也可接（无令牌闸门/动作流会在回执/账本如实标注） |
+| 留痕 | 空白区事件（草案 / 选择卡 / 决定 / 派发 / accept / started / 结果收口 + stop）进主端账本；两端本地执行记录留在各自端；账本不可用 ⇒ 拒绝发起协同（fail-closed） |
+| 离线 | **不排队**：超时即发 stop 并如实回告；v1 只做主端 → 单对端同步一次一条，不做并行 / 多跳 / 广播 |
 
-前提（两端都要）：
+**普通协同 vs 合同委托（怎么选）**：
 
-1. 接**同一个 broker** —— 复用数据面 `Agent-Ops-Edge-Hub` 的 **1888 专用监听**
-   （mTLS + 逐主题 ACL；1883 是匿名监听，不能用），两端各签客户端证书；
-2. 两端 `.env`：`CC_BUS=1`、`CC_DEVICE_ID=<自己的名字>`、`CC_BUS_PEERS=<对端>`，
-   以及 `CC_BUS_HOST/PORT/USER/PASS/CA/CERT/KEYFILE`；
-3. 执行端若开了 `CC_APPROVAL=1`，必须配 `CC_REMOTE_APPROVAL_TARGET=<它的会话>`
-   （没配 ⇒ 远程请求被**明确拒绝**，不会静默放行）。
+- 两者走的是**同一条跨设备执行路径**：主端 Agent 用 `delegate` 提交 → 对端桥起对端自己的
+  Agent 在对方机器上执行 → 结果回传。**合同模式不是让主端 CC 跑到对端机器上工作**。
+- **普通协同**：每份新草案强制弹一次选择卡（仅本次授权），链路留痕完整（草案 / 卡片 /
+  决定 / 派发 / accept / started / 结果 / stop），可跨端点 `/stop`。**日常派活用它就够了**
+  （“让 Pi 上的某个 Agent 查一下 / 写个文件，把结果告诉我”）。
+- **合同委托（`/task`）**：更严格、更可控的可选模式，日常一般不用；适合需要**冻结验收判据、
+  范围/令牌约束、由桥按判据求值出回执、可审计**的任务。它在同一条执行路径外多加一层治理：
+  确认卡即授权（执行期 `delegate` 不再逐次弹卡）、判据冻结进账本、机器判据由主端/对端桥
+  求值、结果出逐条 `pass/fail/unknown/assumed` 回执。
+- 判据里的 `endpoint` **只用于远端可机器求值的检查**（`path_exists` / `path_absent` /
+  `file_contains` / `git_diff_within` / `artifact_hash`，路径写远端机器上的绝对路径）；
+  `manual` 判据始终留在主端由人判定（`/verdict`），**不能带远端 `endpoint`**。
+- `scope.endpoints` 是**本合同授权可委托的远端端点列表**：即使判据全是 `manual`，只要用户
+  要求在远端执行，也要把目标端点（如 `pi/claude` / `pi/opencode`）写进 `scope.endpoints`；
+  执行期 `delegate` 只能派给其中的端点，否则会被合同范围拒绝。
 
-⚠️ 四条边界：
+两端 `.env`（示例）：
 
-- A 端的 `CC_REMOTE_TIMEOUT_SEC`（默认 660）**必须大于**执行端的 `CC_TIMEOUT_SEC`
-  （默认 600），否则 A 先超时、把还在正常跑的任务误报成失败；
-- 本版只支持**普通消息**；合同任务（`/task`）不跨设备（M2）；
-- 验收口径是**单向**（Windows → Pi）；反方向需要 Pi 也配 `CC_BUS_PEERS=win`
-  与对应 ACL，**未验收**；
-- 审批卡**不会代理回 A 端**：你需要去执行端的聊天窗口点。
+```dotenv
+CC_BUS=1
+CC_DEVICE_ID=win              # 或 pi
+CC_AGENT_NAME=                # 留空=harness 名；同机多 harness 各自独立实例
+CC_BUS_PEERS=pi/claude,pi/opencode
+CC_BUS_HOST=<Pi 地址 / Pi 上 127.0.0.1>
+CC_BUS_PORT=1888
+CC_BUS_USER=cc-win            # 每台设备一套客户端证书；每端点独立 MQTT 账号/密码（约定见 broker ACL）
+CC_BUS_CA= / CC_BUS_CERT= / CC_BUS_KEYFILE=
+CC_REMOTE_TIMEOUT_SEC=660
+CC_COLLAB_CARD_TTL_SEC=180    # 协同选择卡等待上限（秒），不选按拒绝处理
+```
 
-验收（两端各跑一遍）：`/devices` 看到对端在线 → `/to <对端> 看看你的工作目录`
-→ 气泡「已派给 → 已接受 → 进度 → 正文」；再做一次写操作，确认执行端弹卡；
-最后 `/stop`，确认对端日志 `killed=True`、进程树真的没了。
+⚠️ 边界与兼容：
 
----
+- **信封 v2 是破坏性升级**：`from`/`to` 必须是 `device/agent` 端点 id，v1 旧信封会被明确拒绝；
+  升级时两端（以及 broker 的 ACL / 账号；客户端证书按设备分）要一起换；
+- 执行端若开了 `CC_APPROVAL=1`，必须配 `CC_REMOTE_APPROVAL_TARGET=<它的会话>`；远端任务
+  按该会话的 `/mode` 决定审批（不再一律强制弹卡）；
+- 审批卡**不会代理回发起端**：需要去对应端点的聊天窗口点（各端点自己的 `/mode` 可设 auto 免卡）；
+- 普通子任务不签发令牌；合同子任务由对端桥**本地签发**令牌（仅在支持令牌闸门的 harness
+  上强制；OpenCode 只能 stop/interrupt，并会如实标注 enforcement）；
+- `data/bus/`（总线证书/私钥）已加入审批 hook 硬 deny：执行 Agent 不能自己读证书绕过强制卡；
+- 真机自验清单：多端点 `/devices` → 普通会话 `delegate` 弹卡/自定义/拒绝/仅本次 → 子端按自己
+  `/mode` 执行且结果/进度回主端 → `/stop` 传播 → `/task` 远端探测/冻结/无卡委托 → 对端判据
+  回传与回执合并。
+
+**与 SSH 的关系：互补，不是替代**
+
+- SSH 适合日常登录、批量运维与传文件；AO 多提供一条**不依赖 SSH 会话**、经聊天平台、
+  带留痕且可委托对端 Agent 的入口。遇到“为什么不直接 SSH”时，答案是：两者作用面不同，
+  互为补充。
+- **已实测（救回场景）**：Pi 上关闭 SSH 后，Windows 侧用 `/task` 合同模式委托 `pi/claude`
+  执行 `systemctl start ssh`，SSH 恢复为 `active` 且 `enabled`（合同判据、账本与回执均留痕）。
+- **IP 变化 / 手机热点**：对端桥只要还连着聊天平台，就不依赖你在同一局域网或记得旧 IP；
+  直接一句话让对端 Agent 报告当前 IP 或调整 IP/网络，再恢复 SSH，Pi 无需接屏幕或网线。
+  前提是对端桥进程仍在跑；跨设备 MQTT 协同本身要求 `CC_BUS_HOST` 指向可达的 broker 地址。
 
 ## 7. 最小骨架（伪代码，不绑定具体实现）
 

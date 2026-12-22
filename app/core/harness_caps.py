@@ -22,6 +22,9 @@ class HarnessCaps:
     stream_events: bool = True
     interrupt: bool = True
     resume: bool = True
+    # v2.4.0：能否**强制只读**地跑一次探测/子起草（plan-only）。没有这项能力的
+    # 端点不会在 hello 里宣告 probe_ok，别的端点也不会把只读探测派给它。
+    probe_ok: bool = False
     why_approval: str = ""
     why_token: str = ""
     why_action_log: str = ""
@@ -56,5 +59,5 @@ def legacy_caps(cwd, sources, name="claude"):
     ok_t, why_t = token_gate_configured(cwd, sources)
     ok_l, why_l = action_log_configured(cwd, sources)
     return HarnessCaps(name=name, approval_gate=ok_a, token_gate=ok_t,
-                       action_log=ok_l, why_approval=why_a,
+                       action_log=ok_l, probe_ok=ok_a, why_approval=why_a,
                        why_token=why_t, why_action_log=why_l)

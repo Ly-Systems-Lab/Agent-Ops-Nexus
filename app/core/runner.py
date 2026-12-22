@@ -204,7 +204,7 @@ class Runner:
         ok_t, why_t = token_gate_configured(cwd, src)
         ok_l, why_l = action_log_configured(cwd, src)
         return HarnessCaps(name=self.name, approval_gate=ok_a, token_gate=ok_t,
-                           action_log=ok_l, why_approval=why_a,
+                           action_log=ok_l, probe_ok=ok_a, why_approval=why_a,
                            why_token=why_t, why_action_log=why_l)
 
     def live_model(self):

@@ -159,6 +159,118 @@ class WeComRenderMixin:
         return False
 
 
+
+    # -- v2.4.0：跨端点协同选择卡（单选端点 + 自定义 + 拒绝）--
+
+    def _collab_intro(self, req):
+        """企微卡片前发的完整详情（Markdown）。
+
+        卡片里的横向行只有约 30 字符，放不下完整草案和多端点列表；
+        所以完整内容走这条普通消息，卡片本身只留短标签和按钮。
+        """
+        from core import collab
+        eps = req.get("endpoints") or []
+        lines = ["📋 **协同草案**",
+                 collab.clip(req.get("draft") or "", 1200), ""]
+        lines.append("**可选端点**：")
+        for i, e in enumerate(eps[:collab.CARD_BUTTON_MAX_ENDPOINTS]):
+            lines.append(collab.endpoint_option_line(i, e))
+        if len(eps) > collab.CARD_BUTTON_MAX_ENDPOINTS:
+            lines.append("（更多端点请直接回复数字，或联系管理员）")
+        if req.get("proposed_endpoint"):
+            lines.append("")
+            lines.append("**拟用**：`%s`" % req["proposed_endpoint"])
+        lines.append("")
+        lines.append("请点下方卡片选择；选哪个端点就派给哪个（改选其它端点时，"
+                     "草案正文按原样在该端点执行）；「自定」不算授权；「拒绝」不开启；"
+                     "%d 秒内不选按拒绝处理。" % int(req.get("ttl_sec") or 0))
+        return "\n".join(lines)
+
+    def _collab_card(self, req):
+        from core import collab
+        eps = req.get("endpoints") or []
+        # ⚠️ 企微 horizontal_content_list 的 value 只有很短的显示额度（约 30 字符），
+        # 且多行/长文本会被截断；所以这里每行只放短标签，完整草案由 `_collab_intro` 发。
+        rows = []
+        if req.get("proposed_endpoint"):
+            rows.append({"keyname": "拟用",
+                         "value": collab.clip(req["proposed_endpoint"], 28)})
+        for i, e in enumerate(eps[:collab.CARD_BUTTON_MAX_ENDPOINTS]):
+            rows.append({"keyname": "端点%d" % (i + 1),
+                         "value": collab.endpoint_row_line(e)})
+        if not eps:
+            rows.append({"keyname": "端点", "value": "（无在线端点）"})
+        if not rows:
+            rows.append({"keyname": "端点", "value": "—"})
+        buttons = []
+        for i in range(min(len(eps), collab.CARD_BUTTON_MAX_ENDPOINTS)):
+            buttons.append({"text": "选%d" % (i + 1), "style": 1,
+                            "key": collab.ep_key(i)})
+        buttons.append({"text": "自定", "style": 2,
+                        "key": collab.COLLAB_CUSTOM_KEY})
+        buttons.append({"text": "拒绝", "style": 3,
+                        "key": collab.COLLAB_REJECT_KEY})
+        ttl = int(req.get("ttl_sec") or 0)
+        return {
+            "card_type": "button_interaction",
+            "source": {"desc": "Agent-Ops-Nexus"},
+            "main_title": {"title": "是否开启本次协同？",
+                           "desc": collab.clip(req.get("draft") or "", 60)},
+            "horizontal_content_list": _cap_rows(rows, "协同卡"),
+            "sub_title_text": ("完整草案见上一条。按编号选端点；「自定」= 回给你的想法"
+                               "（不算授权）；「拒绝」= 不开启本次协同。"
+                               "%d 秒内不选按拒绝处理。" % ttl),
+            "button_list": buttons,
+            "task_id": req.get("collab_id") or "",
+            "card_action": {"type": 1, "url": "https://work.weixin.qq.com"},
+        }
+
+    def _collab_update_card(self, req_id, req, choice, userid):
+        from core import collab
+        ch = choice or {}
+        kind = ch.get("kind") or ""
+        if kind == "endpoint":
+            ep = ch.get("endpoint") or "?"
+            proposed = str(req.get("proposed_endpoint") or "")
+            if proposed and proposed != ep:
+                title = "已选择 %s（改选）" % ep
+                sub = ("实际派给 %s（原拟 %s）；本次已授权（仅本次）。"
+                       % (ep, proposed))
+            else:
+                title = "已选择 %s" % ep
+                sub = "本次协同已授权（仅本次）。"
+        elif kind == "reject":
+            title = "已拒绝本次协同"
+            sub = "没有派发任何远端任务。"
+        elif kind == "custom_wait":
+            title = "等待你的自定义想法…"
+            sub = "请直接回复一条文本；这不是授权。"
+        elif kind == "custom":
+            title = "已收到自定义想法"
+            sub = "已回给 Agent；本次没有派发。"
+        else:
+            title, sub = "协同卡已处理", ""
+        rows = [{"keyname": "草案",
+                 "value": collab.clip(req.get("draft") or "", 26)},
+                {"keyname": "结果", "value": collab.clip(title, 28)},
+                {"keyname": "处理", "value": self._user_label(userid)
+                 + " · " + time.strftime("%H:%M:%S")}]
+        card = {
+            "card_type": "text_notice",
+            "source": {"desc": "Agent-Ops-Nexus"},
+            "main_title": {"title": title,
+                           "desc": collab.clip(req.get("draft") or "", 60)},
+            "horizontal_content_list": _cap_rows(rows, "协同卡(已处理)"),
+            "sub_title_text": sub,
+            "task_id": req.get("collab_id") or "",
+            "card_action": {"type": 1, "url": "https://work.weixin.qq.com"},
+        }
+        r = self.send_update_card(req_id, card)
+        if r.get("sent"):
+            return True
+        log.warning("[collab] 更新协同卡失败：%s", r.get("errmsg") or r.get("errcode"))
+        return False
+
     def _user_label(self, userid):
         """卡片上给人看的名字。**没配映射一律脱敏**，绝不把账号 ID 摆到群里。
 

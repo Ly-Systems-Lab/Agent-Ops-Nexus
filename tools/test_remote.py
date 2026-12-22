@@ -166,7 +166,7 @@ def test_to_errors():
     msg = f._to_command("pi", "c1", 2, "u1", "", "")
     check("缺正文给用法", "用法" in msg, msg)
     msg = f._to_command("dsh 看看", "c1", 2, "u1", "", "")
-    check("未知设备被拒", "未知设备" in msg, msg)
+    check("未知设备被拒", "未知端点" in msg, msg)
     check("未知设备不发信封", last(f.bus, "request") is None)
     f.bus = None
     msg = f._to_command("pi 看看", "c1", 2, "u1", "", "")

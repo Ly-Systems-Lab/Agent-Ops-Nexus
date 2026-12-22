@@ -27,10 +27,14 @@ import uuid
 # 这里用 "bus" 会**一条都进不了 bridge-YYYYMMDD.log**。消息自带 `[bus]` 前缀。
 log = logging.getLogger("bridge")
 
-SCHEMA = 1
-TOPIC_PREFIX = "hub/task"
-TYPES = ("hello", "request", "accept", "progress", "result", "error", "stop")
-DEVICE_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+SCHEMA = 2
+TOPIC_PREFIX = "hub/agent"
+TYPES = ("hello", "request", "accept", "started", "progress", "result",
+         "error", "stop", "probe", "probe_result")
+# v2.4.0：总线身份从「设备」升级为「端点 = device/agent」。每段都只允许安全字符。
+NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+ENDPOINT_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}/[A-Za-z0-9_-]{1,32}$")
+DEVICE_RE = ENDPOINT_RE          # 旧名字保留（语义已变为端点）
 ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
 TASK_RE = re.compile(r"^[A-Za-z0-9._:-]{1,96}$")
 
@@ -42,23 +46,37 @@ DEFAULT_HEARTBEAT_SEC = 30.0
 
 # ---------------- 纯函数：可离线单测 ----------------
 
-def topic_in(device):
-    """`<device>` 的收件箱。设备名**必须**先过白名单字符集。"""
-    dev = (device or "").strip()
-    if not DEVICE_RE.match(dev):
-        raise ValueError("非法设备名：%r" % (device,))
-    return "%s/%s/in" % (TOPIC_PREFIX, dev)
+def split_endpoint(endpoint):
+    """`device/agent` → `(device, agent)`；非法抛 ValueError。"""
+    ep = (endpoint or "").strip()
+    if not ENDPOINT_RE.match(ep):
+        raise ValueError("非法端点 id（应为 device/agent）：%r" % (endpoint,))
+    dev, ag = ep.split("/", 1)
+    return dev, ag
+
+
+def valid_endpoint(endpoint):
+    return isinstance(endpoint, str) and bool(ENDPOINT_RE.match(endpoint.strip()))
+
+
+def topic_in(endpoint):
+    """`<device>/<agent>` 端点的收件箱。端点名**必须**先过白名单字符集。"""
+    dev, ag = split_endpoint(endpoint)
+    return "%s/%s/%s/in" % (TOPIC_PREFIX, dev, ag)
 
 
 def make_envelope(type_, from_dev, to_dev, task_id="", body=None,
                   msg_id="", ts=None):
-    """构造一个信封。**只做形状检查**，不做授权检查（那是 validate 的事）。"""
+    """构造一个信封。**只做形状检查**，不做授权检查（那是 validate 的事）。
+
+    v2：`from_dev` / `to_dev` 是端点 id（`device/agent`）。
+    """
     t = (type_ or "").strip()
     if t not in TYPES:
         raise ValueError("未知 type：%r" % (type_,))
-    if not DEVICE_RE.match((from_dev or "").strip()):
+    if not ENDPOINT_RE.match((from_dev or "").strip()):
         raise ValueError("非法 from：%r" % (from_dev,))
-    if not DEVICE_RE.match((to_dev or "").strip()):
+    if not ENDPOINT_RE.match((to_dev or "").strip()):
         raise ValueError("非法 to：%r" % (to_dev,))
     tid = (task_id or "").strip()
     if tid and not TASK_RE.match(tid):
@@ -115,10 +133,10 @@ def validate_envelope(env, self_dev, peers, max_bytes=DEFAULT_MAX_BYTES):
     if t not in TYPES:
         return None, "type 非法：%r" % (t,)
     frm, to = env.get("from"), env.get("to")
-    if not isinstance(frm, str) or not DEVICE_RE.match(frm):
-        return None, "from 非法"
-    if not isinstance(to, str) or not DEVICE_RE.match(to):
-        return None, "to 非法"
+    if not isinstance(frm, str) or not ENDPOINT_RE.match(frm):
+        return None, "from 非法（应为 device/agent）"
+    if not isinstance(to, str) or not ENDPOINT_RE.match(to):
+        return None, "to 非法（应为 device/agent）"
     if to != (self_dev or "").strip():
         return None, "不是发给本机（to=%r）" % (to,)
     if frm == (self_dev or "").strip():
@@ -144,12 +162,15 @@ def validate_envelope(env, self_dev, peers, max_bytes=DEFAULT_MAX_BYTES):
     return env, ""
 
 
-def config_problem(device_id, host, peers, port, ca="", cert="", keyfile=""):
-    """启动前的配置检查；返回错误文案，通过时返回空串。"""
-    dev = (device_id or "").strip()
-    if not DEVICE_RE.match(dev):
-        return ("CC_DEVICE_ID 必须是 1~32 位字母/数字/_/-（当前 %r）"
-                % (device_id,))
+def config_problem(endpoint, host, peers, port, ca="", cert="", keyfile=""):
+    """启动前的配置检查；返回错误文案，通过时返回空串。
+
+    `endpoint` = `CC_DEVICE_ID/CC_AGENT_NAME`（v2.4.0）；`peers` 是同格式的端点列表。
+    """
+    ep = (endpoint or "").strip()
+    if not ENDPOINT_RE.match(ep):
+        return ("端点 id 必须是 `device/agent`（两段各 1~32 位字母/数字/_/-，当前 %r）"
+                % (endpoint,))
     if not (host or "").strip():
         return "CC_BUS_HOST 未配置"
     try:
@@ -161,12 +182,12 @@ def config_problem(device_id, host, peers, port, ca="", cert="", keyfile=""):
     raw = peers.split(",") if isinstance(peers, str) else (peers or ())
     ps = [str(x).strip() for x in raw if str(x).strip()]
     if not ps:
-        return "CC_BUS_PEERS 未配置（至少一个对端设备）"
+        return "CC_BUS_PEERS 未配置（至少一个对端端点，格式 device/agent）"
     for x in ps:
-        if not DEVICE_RE.match(x):
-            return "CC_BUS_PEERS 里有非法设备名：%r" % (x,)
-    if dev in ps:
-        return "CC_BUS_PEERS 不能包含本机（%s）" % dev
+        if not ENDPOINT_RE.match(x):
+            return "CC_BUS_PEERS 里有非法端点 id：%r（应为 device/agent）" % (x,)
+    if ep in ps:
+        return "CC_BUS_PEERS 不能包含本机端点（%s）" % ep
     if bool(cert) != bool(keyfile):
         return "CC_BUS_CERT 与 CC_BUS_KEYFILE 必须同时配置或同时留空"
     for label, path in (("CC_BUS_CA", ca), ("CC_BUS_CERT", cert),
@@ -265,13 +286,19 @@ class BusClient:
     不会影响 paho 的网络线程。
     """
 
-    def __init__(self, device_id, peers, host, port=8883, user="", password="",
-                 ca="", cert="", keyfile="", qos=DEFAULT_QOS,
+    def __init__(self, device_id="", peers=(), host="", port=8883, user="",
+                 password="", ca="", cert="", keyfile="", qos=DEFAULT_QOS,
                  heartbeat_sec=DEFAULT_HEARTBEAT_SEC,
                  max_bytes=DEFAULT_MAX_BYTES, dedupe_sec=DEFAULT_DEDUPE_SEC,
                  on_envelope=None, version="", harness="", approval=False,
-                 keepalive=None):
-        self.device_id = (device_id or "").strip()
+                 keepalive=None, endpoint="", contract_ok=False, probe_ok=False):
+        # `device_id` 参数保留旧名；v2.4.0 起它的值必须是端点 id（device/agent）。
+        ep = (endpoint or device_id or "").strip()
+        self.device, self.agent = split_endpoint(ep)
+        self.endpoint = ep
+        self.device_id = ep           # 兼容旧属性名（值已是端点 id）
+        self.contract_ok = bool(contract_ok)
+        self.probe_ok = bool(probe_ok)
         self.peers = tuple(str(x).strip() for x in (peers or ()) if str(x).strip())
         self.host = (host or "").strip()
         self.port = int(port)
@@ -310,7 +337,8 @@ class BusClient:
                 "CC_BUS=1 需要 paho-mqtt：pip install 'paho-mqtt>=2.0,<3'") from e
 
         c = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
-                        client_id="cc-%s-%d" % (self.device_id, os.getpid()),
+                        client_id="cc-%s-%d" % (self.endpoint.replace("/", "-"),
+                                                os.getpid()),
                         reconnect_on_failure=True)
         c.on_connect = self._on_connect
         c.on_disconnect = self._on_disconnect
@@ -337,8 +365,8 @@ class BusClient:
             self._hb = threading.Thread(target=self._heartbeat_loop, daemon=True,
                                         name="bus-heartbeat")
             self._hb.start()
-        log.info("[bus] 启动 device=%s → %s:%s peers=%s qos=%s",
-                 self.device_id, self.host, self.port,
+        log.info("[bus] 启动 endpoint=%s → %s:%s peers=%s qos=%s",
+                 self.endpoint, self.host, self.port,
                  ",".join(self.peers), self.qos)
 
     def stop(self):
@@ -367,8 +395,8 @@ class BusClient:
             return
         self._connected.set()
         try:
-            client.subscribe(topic_in(self.device_id), qos=self.qos)
-            log.info("[bus] connected，已订阅 %s", topic_in(self.device_id))
+            client.subscribe(topic_in(self.endpoint), qos=self.qos)
+            log.info("[bus] connected，已订阅 %s", topic_in(self.endpoint))
         except Exception as e:                       # noqa: BLE001
             log.error("[bus] 订阅失败：%s: %s", type(e).__name__, e)
         self.publish_hello(ack=False)
@@ -382,7 +410,7 @@ class BusClient:
         self._counters["recv"] += 1
         try:
             env = decode(msg.payload)
-            env, why = validate_envelope(env, self.device_id, self.peers,
+            env, why = validate_envelope(env, self.endpoint, self.peers,
                                          max_bytes=self.max_bytes)
         except (ValueError, UnicodeDecodeError) as e:
             self._counters["dropped"] += 1
@@ -429,8 +457,10 @@ class BusClient:
 
     # -- 发布 --
     def hello_body(self, ack=False):
-        return {"device": self.device_id, "version": self.version,
-                "harness": self.harness, "approval": self.approval,
+        return {"device": self.device, "agent": self.agent,
+                "version": self.version, "harness": self.harness,
+                "approval": self.approval,
+                "contract_ok": self.contract_ok, "probe_ok": self.probe_ok,
                 "ack": bool(ack)}
 
     def publish_hello(self, ack=False):
@@ -451,7 +481,7 @@ class BusClient:
             log.warning("[bus] 未连接，丢弃 %s → %s", type_, to_dev)
             return False
         try:
-            env = make_envelope(type_, self.device_id, to_dev,
+            env = make_envelope(type_, self.endpoint, to_dev,
                                 task_id=task_id, body=body, msg_id=msg_id)
             payload = encode(env)
         except ValueError as e:
@@ -484,9 +514,13 @@ class BusClient:
             st = self._peer_state.setdefault(env["from"], {})
             st["last_seen"] = time.time()
             if env["type"] == "hello":
+                st["device"] = body.get("device") or st.get("device") or ""
+                st["agent"] = body.get("agent") or st.get("agent") or ""
                 st["version"] = body.get("version") or st.get("version") or ""
                 st["harness"] = body.get("harness") or st.get("harness") or ""
                 st["approval"] = body.get("approval")
+                st["contract_ok"] = bool(body.get("contract_ok"))
+                st["probe_ok"] = bool(body.get("probe_ok"))
 
     def wait_connected(self, timeout=10):
         return self._connected.wait(timeout)
@@ -494,7 +528,8 @@ class BusClient:
     def status(self):
         with self._lock:
             peers = {k: dict(v) for k, v in self._peer_state.items()}
-            return {"device": self.device_id,
+            return {"endpoint": self.endpoint,
+                    "device": self.device, "agent": self.agent,
                     "connected": self._connected.is_set(),
                     "peers": peers,
                     "counters": dict(self._counters)}

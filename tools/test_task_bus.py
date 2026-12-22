@@ -1,7 +1,7 @@
-"""跨设备任务信封（v2.2.0 M0）的离线单测。
+"""跨端点任务信封（v2.4.0，信封 v2 / 端点 = device/agent）的离线单测。
 
 **不连 broker、不开端口**：只验纯逻辑 —— 主题名、信封校验、去重、UTF-8 分片、
-重组、启动配置检查。真机链路（mTLS / ACL / 心跳）在 M0 验收清单里单独过。
+重组、启动配置检查。真机链路（mTLS / ACL / 心跳）在验收清单里单独过。
 
 用法： .venv/Scripts/python.exe -X utf8 tools/test_task_bus.py
 """
@@ -34,56 +34,78 @@ def expect_raise(name, fn, *a, **kw):
 
 
 def test_topic():
-    print("\n== 主题 ==")
-    check("正常设备名", B.topic_in("pi") == "hub/task/pi/in")
-    check("带 -_", B.topic_in("cc-win_2") == "hub/task/cc-win_2/in")
-    expect_raise("空设备名", B.topic_in, "")
-    expect_raise("含斜杠", B.topic_in, "pi/evil")
-    expect_raise("含空格", B.topic_in, "pi x")
+    print("\n== 主题（端点 = device/agent）==")
+    check("正常端点", B.topic_in("pi/claude") == "hub/agent/pi/claude/in")
+    check("带 -_", B.topic_in("cc-win_2/opencode") ==
+          "hub/agent/cc-win_2/opencode/in")
+    expect_raise("空端点", B.topic_in, "")
+    expect_raise("缺 agent", B.topic_in, "pi")
+    expect_raise("非法段", B.topic_in, "pi/evil x")
+    expect_raise("多一段", B.topic_in, "pi/evil/x")
+    check("split_endpoint", B.split_endpoint("pi/opencode") == ("pi", "opencode"))
+    check("valid_endpoint", B.valid_endpoint("win/claude"))
 
 
 def test_envelope():
-    print("\n== 信封 ==")
-    env = B.make_envelope("request", "win", "pi", task_id="rt-1",
-                          body={"text": "你好"})
+    print("\n== 信封 v2 ==")
+    env = B.make_envelope("request", "win/claude", "pi/opencode",
+                          task_id="rt-1", body={"text": "你好"})
     check("字段齐全",
-          env["v"] == 1 and env["type"] == "request" and env["from"] == "win"
-          and env["to"] == "pi" and env["task_id"] == "rt-1")
-    ok, why = B.validate_envelope(B.decode(B.encode(env)), "pi", ["win"])
+          env["v"] == 2 and env["type"] == "request"
+          and env["from"] == "win/claude" and env["to"] == "pi/opencode"
+          and env["task_id"] == "rt-1")
+    ok, why = B.validate_envelope(B.decode(B.encode(env)), "pi/opencode",
+                                  ["win/claude"])
     check("往返 + 校验通过", ok is not None, why)
 
-    hello = B.make_envelope("hello", "win", "pi", body={"ack": False})
-    ok, why = B.validate_envelope(hello, "pi", ["win"])
+    hello = B.make_envelope("hello", "win/claude", "pi/opencode",
+                            body={"ack": False})
+    ok, why = B.validate_envelope(hello, "pi/opencode", ["win/claude"])
     check("hello 不要求 task_id", ok is not None, why)
 
-    expect_raise("request 缺 task_id", B.make_envelope, "request", "win", "pi")
-    expect_raise("未知 type", B.make_envelope, "nope", "win", "pi", "t")
-    expect_raise("非法 from", B.make_envelope, "hello", "w in", "pi")
+    for t in ("probe", "probe_result", "started"):
+        e2 = B.make_envelope(t, "win/claude", "pi/opencode", task_id="pr-1",
+                             body={})
+        ok2, why2 = B.validate_envelope(e2, "pi/opencode", ["win/claude"])
+        check("type=%s 可用" % t, ok2 is not None, why2)
+
+    expect_raise("request 缺 task_id", B.make_envelope, "request",
+                 "win/claude", "pi/opencode")
+    expect_raise("未知 type", B.make_envelope, "nope", "win/claude",
+                 "pi/opencode", "t")
+    expect_raise("非法 from（缺 /agent）", B.make_envelope, "hello", "win",
+                 "pi/opencode")
+
+    bad = dict(env)
+    bad["v"] = 1
+    check("v1 旧信封被拒（不静默当普通任务）",
+          B.validate_envelope(bad, "pi/opencode", ["win/claude"])[0] is None)
 
     bad = dict(env)
     bad["v"] = 999
     check("版本不认识被拒",
-          B.validate_envelope(bad, "pi", ["win"])[0] is None)
+          B.validate_envelope(bad, "pi/opencode", ["win/claude"])[0] is None)
 
     bad = dict(env)
-    bad["from"] = "dsh"
+    bad["from"] = "dsh/claude"
     check("from 不在 peers 被拒",
-          B.validate_envelope(bad, "pi", ["win"])[0] is None)
+          B.validate_envelope(bad, "pi/opencode", ["win/claude"])[0] is None)
 
     bad = dict(env)
-    bad["to"] = "pi2"
-    check("to 不是本机被拒",
-          B.validate_envelope(bad, "pi", ["win"])[0] is None)
+    bad["to"] = "pi/claude"
+    check("to 不是本端点被拒",
+          B.validate_envelope(bad, "pi/opencode", ["win/claude"])[0] is None)
 
     bad = dict(env)
-    bad["from"] = "pi"
+    bad["from"] = "pi/opencode"
     check("from 是本机（回声）被拒",
-          B.validate_envelope(bad, "pi", ["win"])[0] is None)
+          B.validate_envelope(bad, "pi/opencode", ["pi/opencode"])[0] is None)
 
-    big = B.make_envelope("request", "win", "pi", task_id="rt-2",
-                          body={"text": "x" * 5000})
+    big = B.make_envelope("request", "win/claude", "pi/opencode",
+                          task_id="rt-2", body={"text": "x" * 5000})
     check("超过 max_bytes 被拒",
-          B.validate_envelope(big, "pi", ["win"], max_bytes=1024)[0] is None)
+          B.validate_envelope(big, "pi/opencode", ["win/claude"],
+                              max_bytes=1024)[0] is None)
 
 
 def test_dedupe():
@@ -143,26 +165,31 @@ def test_client_callbacks():
         is_failure = False
 
     got = []
-    b = B.BusClient("pi", ["win"], "h", on_envelope=got.append)
+    b = B.BusClient("pi/opencode", ["win/claude"], "h",
+                    on_envelope=got.append, contract_ok=False, probe_ok=True)
     fm = FakeMqtt()
     b._mqtt = fm
     b._on_connect(fm, None, None, RC(), None)
     check("on_connect 订阅自己的收件箱",
-          fm.subs == [("hub/task/pi/in", 1)], repr(fm.subs))
+          fm.subs == [("hub/agent/pi/opencode/in", 1)], repr(fm.subs))
     check("on_connect 发了 hello",
-          len(fm.pubs) == 1 and fm.pubs[0][0] == "hub/task/win/in")
+          len(fm.pubs) == 1 and fm.pubs[0][0] == "hub/agent/win/claude/in")
     env = B.decode(fm.pubs[0][1])
     check("hello 的 from/to/ack 正确",
-          env["type"] == "hello" and env["from"] == "pi"
-          and env["to"] == "win" and env["body"]["ack"] is False)
+          env["type"] == "hello" and env["from"] == "pi/opencode"
+          and env["to"] == "win/claude" and env["body"]["ack"] is False)
+    check("hello 带端点能力位",
+          env["body"].get("device") == "pi" and env["body"].get("agent") == "opencode"
+          and env["body"].get("probe_ok") is True
+          and env["body"].get("contract_ok") is False)
 
     class Msg:
         def __init__(self, payload):
             self.payload = payload
-            self.topic = "hub/task/pi/in"
+            self.topic = "hub/agent/pi/opencode/in"
 
-    req = B.make_envelope("request", "win", "pi", task_id="rt-9",
-                          body={"text": "hi"})
+    req = B.make_envelope("request", "win/claude", "pi/opencode",
+                          task_id="rt-9", body={"text": "hi"})
     b._on_message(None, None, Msg(B.encode(req)))
     queued = b._q.get(timeout=1)
     check("合法信封入队", queued["task_id"] == "rt-9")
@@ -171,7 +198,7 @@ def test_client_callbacks():
     check("重复 id 不再入队", b._q.empty())
 
     bad = dict(req)
-    bad["from"] = "dsh"
+    bad["from"] = "dsh/claude"
     b._on_message(None, None, Msg(B.encode(bad)))
     check("非 peers 的消息丢弃", b._q.empty())
     check("丢弃计数 > 0", b.status()["counters"]["dropped"] >= 1)
@@ -179,25 +206,38 @@ def test_client_callbacks():
 
 def test_config():
     print("\n== 启动配置 ==")
-    check("合法配置", B.config_problem("win", "1.2.3.4", ["pi"], 8883) == "")
+    check("合法配置", B.config_problem("win/claude", "1.2.3.4",
+                                    ["pi/claude"], 8883) == "")
     check("peers 也接受逗号字符串",
-          B.config_problem("win", "h", "pi,dsh", 8883) == "")
-    check("空设备名", B.config_problem("", "h", ["pi"], 8883) != "")
-    check("非法设备名", B.config_problem("w in", "h", ["pi"], 8883) != "")
-    check("空 host", B.config_problem("win", "", ["pi"], 8883) != "")
-    check("空 peers", B.config_problem("win", "h", [], 8883) != "")
-    check("peers 含本机", B.config_problem("win", "h", ["win"], 8883) != "")
-    check("端口越界", B.config_problem("win", "h", ["pi"], 70000) != "")
-    check("端口不是数字", B.config_problem("win", "h", ["pi"], "x") != "")
+          B.config_problem("win/claude", "h", "pi/claude,pi/opencode",
+                           8883) == "")
+    check("空端点", B.config_problem("", "h", ["pi/claude"], 8883) != "")
+    check("旧式只有 device（缺 agent）被拒",
+          B.config_problem("win", "h", ["pi/claude"], 8883) != "")
+    check("非法端点", B.config_problem("w in/claude", "h", ["pi/claude"],
+                                    8883) != "")
+    check("peers 用旧式 device 被拒",
+          B.config_problem("win/claude", "h", ["pi"], 8883) != "")
+    check("空 host", B.config_problem("win/claude", "", ["pi/claude"],
+                                      8883) != "")
+    check("空 peers", B.config_problem("win/claude", "h", [], 8883) != "")
+    check("peers 含本机",
+          B.config_problem("win/claude", "h", ["win/claude"], 8883) != "")
+    check("端口越界", B.config_problem("win/claude", "h", ["pi/claude"],
+                                     70000) != "")
+    check("端口不是数字", B.config_problem("win/claude", "h",
+                                       ["pi/claude"], "x") != "")
     check("只有 cert 没私钥",
-          B.config_problem("win", "h", ["pi"], 8883, cert="/tmp/x") != "")
+          B.config_problem("win/claude", "h", ["pi/claude"], 8883,
+                           cert="/tmp/x") != "")
     with tempfile.TemporaryDirectory() as d:
         ca = os.path.join(d, "ca.pem")
         open(ca, "wb").close()
         check("文件存在就通过",
-              B.config_problem("win", "h", ["pi"], 8883, ca=ca) == "")
+              B.config_problem("win/claude", "h", ["pi/claude"], 8883,
+                               ca=ca) == "")
         check("文件不存在就拒",
-              B.config_problem("win", "h", ["pi"], 8883,
+              B.config_problem("win/claude", "h", ["pi/claude"], 8883,
                                ca=os.path.join(d, "nope.pem")) != "")
 
 
@@ -212,17 +252,19 @@ class _FakeMqtt:
 
 def test_publish_msg_id():
     print("\n== publish 固定 id（验去重用的排障开关） ==")
-    b = B.BusClient("win", ["pi"], "127.0.0.1")
+    b = B.BusClient("win/claude", ["pi/opencode"], "127.0.0.1")
     b._mqtt = _FakeMqtt()
     b._connected.set()
-    ok1 = b.publish("pi", "request", body={"text": ""}, task_id="rt-1",
-                    msg_id="fixed-1")
-    ok2 = b.publish("pi", "request", body={"text": ""}, task_id="rt-1",
-                    msg_id="fixed-1")
+    ok1 = b.publish("pi/opencode", "request", body={"text": ""},
+                    task_id="rt-1", msg_id="fixed-1")
+    ok2 = b.publish("pi/opencode", "request", body={"text": ""},
+                    task_id="rt-1", msg_id="fixed-1")
     ids = [B.decode(p).get("id") for _, p, _ in b._mqtt.sent]
     check("两次发了同一个 id", ok1 and ok2 and ids == ["fixed-1", "fixed-1"],
           str(ids))
-    b.publish("pi", "request", body={"text": ""}, task_id="rt-2")
+    check("主题按端点分层",
+          b._mqtt.sent[0][0] == "hub/agent/pi/opencode/in")
+    b.publish("pi/opencode", "request", body={"text": ""}, task_id="rt-2")
     ids = [B.decode(p).get("id") for _, p, _ in b._mqtt.sent]
     check("不给 id 则每次新生成", bool(ids[2]) and ids[2] != "fixed-1", ids[2])
 

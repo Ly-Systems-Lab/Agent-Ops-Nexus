@@ -1180,7 +1180,7 @@ def test_robustness():
         def __init__(self):
             self.calls = []
 
-        def run(self, text, sid, cwd, on_progress=None):
+        def run(self, text, sid, cwd, on_progress=None, extra_env=None):
             self.calls.append((sid, cwd))
             return {"ok": True, "text": "done", "session_id": "sid-new",
                     "is_error": False, "subtype": "success", "denials": [],
@@ -1395,7 +1395,7 @@ def test_stream_reply():
         def kill_current(self):
             return True
 
-        def run(self, text, session_id, cwd, on_progress=None):
+        def run(self, text, session_id, cwd, on_progress=None, extra_env=None):
             for i, (desc, n) in enumerate(self.progress):
                 if on_progress:
                     on_progress(desc, n)

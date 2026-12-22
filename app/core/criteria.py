@@ -98,6 +98,7 @@ def lint(doc):
         errs.append("request_sha256 必须是 64 位十六进制")
 
     scope = doc.get("scope")
+    scope_endpoints = []
     if not isinstance(scope, dict):
         errs.append("scope 必须是对象")
     else:
@@ -105,6 +106,17 @@ def lint(doc):
             v = scope.get(k)
             if v is not None and not _str_list(v):
                 errs.append("scope.%s 必须是字符串数组" % k)
+        eps = scope.get("endpoints")
+        if eps is not None:
+            if not _str_list(eps):
+                errs.append("scope.endpoints 必须是字符串数组")
+            else:
+                for ep in eps:
+                    if not _valid_endpoint(ep):
+                        errs.append("scope.endpoints 里有非法端点 id：%r"
+                                    "（应为 device/agent）" % (ep,))
+                    else:
+                        scope_endpoints.append(ep.strip())
 
     budget = doc.get("budget")
     if budget is not None:
@@ -134,6 +146,7 @@ def lint(doc):
         return errs
 
     seen = set()
+    manual_remote = []
     for i, it in enumerate(items):
         where = "items[%d]" % i
         if not isinstance(it, dict):
@@ -152,8 +165,40 @@ def lint(doc):
         w = it.get("weight", "required")
         if w not in WEIGHTS:
             errs.append("%s.weight 必须是 %s 之一" % (where, "/".join(WEIGHTS)))
+        ep = it.get("endpoint")
+        if ep not in (None, ""):
+            if not isinstance(ep, str) or not _valid_endpoint(ep):
+                errs.append("%s.endpoint 必须是 device/agent 形式的端点 id" % where)
+            else:
+                ep = ep.strip()
+                if ep not in scope_endpoints:
+                    errs.append("%s.endpoint=%r 不在 scope.endpoints 里" % (where, ep))
+                if ((it.get("machine_check") or {}).get("kind") == "manual"):
+                    # 同类错误聚合成一条（2026-12-23 真机：6 条 manual 全带
+                    # endpoint，报错重复 6 遍；人看不懂重点）。
+                    manual_remote.append(str(iid or where))
         errs += _lint_check(where, it.get("machine_check"))
+    if manual_remote:
+        errs.append("以下 manual 判据不能带远端 endpoint（人工判定留在主端，"
+                    "请省略 endpoint）：%s" % "、".join(manual_remote))
     return errs
+
+
+def _valid_endpoint(ep):
+    import re as _re
+    return isinstance(ep, str) and bool(
+        _re.match(r"^[A-Za-z0-9_-]{1,32}/[A-Za-z0-9_-]{1,32}$", ep.strip()))
+
+
+def items_for_endpoint(doc, endpoint=""):
+    """取属于某个端点的判据项（``endpoint=""`` 或省略 = 主端本地）。"""
+    want = (endpoint or "").strip()
+    out = []
+    for it in (doc or {}).get("items") or []:
+        ep = str(it.get("endpoint") or "").strip()
+        if ep == want:
+            out.append(it)
+    return out
 
 
 def _lint_check(where, mc):
@@ -231,10 +276,14 @@ def _under(path, root):
 
 
 def _result(item, verdict, detail="", evidence_ref=None):
-    return {"id": item.get("id"), "title": item.get("title") or "",
-            "weight": item.get("weight") or "required",
-            "verdict": verdict, "detail": detail,
-            "evidence_ref": evidence_ref}
+    out = {"id": item.get("id"), "title": item.get("title") or "",
+           "weight": item.get("weight") or "required",
+           "verdict": verdict, "detail": detail,
+           "evidence_ref": evidence_ref}
+    ep = str(item.get("endpoint") or "").strip()
+    if ep:
+        out["endpoint"] = ep
+    return out
 
 
 def _git_changed(repo):
@@ -347,8 +396,12 @@ def _eval_one(item, mc, base, deny):
     return _result(item, "unknown", "不支持的 machine_check：%r" % kind)
 
 
-def evaluate(doc, base=""):
-    """跑全部判据。返回 `(results, evidence)`。
+def evaluate(doc, base="", endpoint=""):
+    """跑判据。返回 `(results, evidence)`。
+
+    v2.4.0：只求值**属于这个端点**的判据（`endpoint=""` = 主端本地项，即未带
+    `endpoint` 字段的项）。远端判据由对端桥用它的端点 id 调本函数求值。
+    这样本地合同任务不会把远端项当成本地路径误判。
 
     `evidence` 是给账本的原始产物指针（`add_evidence` 用）。
     ⚠️ 判不了的一律 `unknown`，**不会**因为"看起来像"就判 pass。
@@ -356,7 +409,11 @@ def evaluate(doc, base=""):
     scope = doc.get("scope") or {}
     deny = scope.get("deny") or []
     results, evidence = [], []
+    want = (endpoint or "").strip()
     for item in doc.get("items") or []:
+        ep = str(item.get("endpoint") or "").strip()
+        if ep != want:
+            continue
         mc = item.get("machine_check") or {}
         r = _eval_one(item, mc, base, deny)
         results.append(r)

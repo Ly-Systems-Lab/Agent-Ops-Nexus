@@ -36,6 +36,17 @@ class WeComPlatformMixin:
     def plat_approval_update_card(self, reply_token, req, allow, userid):
         return self._approval_update_card(reply_token, req, allow, userid)
 
+
+    # v2.4.0：跨端点协同选择卡
+    def plat_collab_card(self, req):
+        return self._collab_card(req)
+
+    def plat_collab_intro(self, req):
+        return self._collab_intro(req)
+
+    def plat_collab_update_card(self, reply_token, req, choice, userid):
+        return self._collab_update_card(reply_token, req, choice, userid)
+
     # ③' 一个气泡装下 ack 与正文（没有 reply_token 就没有气泡）
     def plat_open_bubble(self, reply_token, chatid, chat_type):
         if not reply_token:

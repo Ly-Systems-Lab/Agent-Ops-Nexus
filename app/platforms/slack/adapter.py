@@ -37,6 +37,14 @@ class SlackPlatformMixin:
     def plat_approval_update_card(self, reply_token, req, allow, userid):
         return self._approval_update_card(reply_token, req, allow, userid)
 
+
+    # v2.4.0：跨端点协同选择卡
+    def plat_collab_card(self, req):
+        return self._collab_card(req)
+
+    def plat_collab_update_card(self, reply_token, req, choice, userid):
+        return self._collab_update_card(reply_token, req, choice, userid)
+
     # ② 一个气泡装下 ack 与正文（Slack：同一条消息反复 chat.update）
     #    token 是 `channel|thread_ts`；解析不出来就退回用 chatid 新建一条。
     def plat_open_bubble(self, reply_token, chatid, chat_type):

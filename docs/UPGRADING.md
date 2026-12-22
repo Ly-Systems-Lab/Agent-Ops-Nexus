@@ -106,6 +106,64 @@ v1.0.0 之前那几条是补记的 —— 格式一致，但当时并不全。
 
 ## 七、版本记录
 
+### 2026-12-23 · **v2.4.0**（跨端点协同：`设备/agent` 端点 / Agent 委托 / 合同委托）
+
+**总线身份从「设备」升级为「端点 = `设备/agent`」**：同一台 Pi 可以同时有
+`pi/claude`、`pi/opencode` 两个端点（各自独立桥进程 / 机器人 / 总线账号与收件箱 / ACL）。
+执行 Agent 可以经 `tools/agentctl.py` 只读探测并起草「协同草案」，桥在聊天里弹**必然确认的
+选择卡**（单选端点 / 自定义 / 拒绝；每份新草案都弹、仅本次）；`/task` 合同任务可由主端委托
+给冻结在 `scope.endpoints` 里的端点，确认卡即授权、执行期间不再逐次弹协同卡；远端判据由
+**对端桥**在本机求值后回传。AO 只强制并留痕「草案 → 人工确认 → 派发 → 对端接受 → 开工」
+及结果收口；两端执行都是日常任务，各按自己窗口 `/mode`。
+
+- **端点 / 信封 v2（破坏性）**：`CC_BUS_PEERS` 改为 `device/agent` 端点列表；主题
+  `hub/agent/<device>/<agent>/in`；`hello` 带 `agent` / `probe_ok` / `contract_ok`；
+  新增信封类型 `probe` / `probe_result` / `started`；旧 v1 信封明确拒绝（不静默当普通任务）。
+- **空白区强制卡**：普通会话每份新草案强制弹一次（无视 `/mode`）——单选在线端点、
+  自定义（A：文本回给 Agent，不授权）、拒绝；授权仅本次子任务生命周期。
+- **只读探测**：`probe` 在端点 plan-only / readonly 下跑（Claude `CC_PLAN_ONLY`、
+  OpenCode `CC_MODE=readonly`），不弹卡、有限额、留痕；端点须宣告 `probe_ok`。
+- **合同委托**：`scope.endpoints` + 判据项 `endpoint`；确认卡显示端点标签；远端判据只发
+  给对应端点，由对端桥本地求值回传（`checker=remote-bridge:<端点>`）；缺失项 fail-closed
+  `unknown`；子任务由对端桥本地签发令牌/动作流（仅对支持的 harness 强制；OpenCode 如实
+  标注 enforcement）；主端合同规则保持现行不变。
+- **远端任务档位**：远端任务/子任务不再一律 `force_ask`，改为按端点自己窗口的 `/mode`
+  （`auto` 不弹卡 / `ask` 弹卡 / `readonly` 只读）。
+- **留痕 / 停止**：空白区 `collab_*` 事件 + child 登记 `host=<端点>`；结果/失败/停止收口进
+  父账本；`/stop` 向在途远端子任务发 stop 并如实汇总 ack。
+- **安全**：`data/bus/` 加入审批 hook 硬 deny；空白区账本不可用 ⇒ 拒绝发起协同。
+- **Agent 接口**：`tools/agentctl.py`（`endpoints` / `probe` / `delegate`）+ 桥注入
+  `CC_RUN_ID` / `CC_AGENTCTL`（OpenCode 另按 cwd 唯一匹配兜底）；hook 识别并放行只读探测，
+  `delegate` 交给桥的强制卡（不再叠普通审批卡）；`/mode readonly` 与 plan-only 拒绝 delegate。
+
+| 文件 | 能否整份替换 | 你要动脑的地方 |
+|---|---|---|
+| `app/core/task_bus.py` | ⚠️ **需看** | 信封 v2 / 端点主题 / 新 type；自研分支按 v2 改 |
+| `app/core/bridge_core.py` | ⚠️ **需看** | 空白区状态机 / 合同委托 / 远端 `/mode` / stop 传播；改过回执/ `/to` 的先 diff |
+| `app/core/criteria.py` / `task_flow.py` | ⚠️ **需看** | `scope.endpoints` / `item.endpoint`；确认卡展示 |
+| `app/core/collab.py` / `tools/agentctl.py` | ✅ | 新增：空白区纯逻辑 / Agent CLI |
+| `app/core/control.py` | ✅ | `runs/` 结果文件辅助 |
+| `app/bridge.py` | ⚠️ **需看** | `CC_AGENT_NAME` / 端点 id / `hello` 能力位；改过 `main()` 的先 diff |
+| `app/platforms/*` | ✅ | 协同选择卡渲染/更新（`plat_collab_card` / `plat_collab_update_card`） |
+| `tools/approval_hook.py` | ⚠️ **需看** | agentctl 精确识别 + `data/bus` 硬 deny；有本地定制需合并 |
+| `.env.example` / `README.md` / `docs/claude-code-wecom-guide.md` §6.13 / `VERSION` | ✅ | 端点配置、流程、边界与版本号 |
+| `tools/test_collab.py` / `test_task_bus.py` / `test_remote.py` / `test_children.py` | ❌ 通常不抄 | 离线回归；旧单测按 v2 端点同步 |
+
+**兼容性**：`CC_BUS=0`（默认）时不 import paho、不启用协同，其余行为不变；
+`CC_BUS=1` 必须一起升级到端点 id + 信封 v2（broker 账号/ACL 按端点配置；客户端证书按设备分，同一设备多个端点共用一套）。
+`/task` 主端规则、上下文回显、多平台行为不变。
+
+**验收状态（2026-12-23）**：离线套件全过（`check_layers` 28/22、`test_collab`、
+`test_task_bus`、`test_remote`、`test_task_flow`、`test_phase1 --skip-llm`、
+`test_children`、`test_stop_scope`、`test_criteria` 等全部 rc=0）。
+**真机已验收（2026-12-23）**：多端点 `/devices` 与只读探测；普通委托强制单卡（改选 / 自定义 /
+拒绝 / 仅本次 / 对端自己的 `/mode`）；跨端点 `/stop`（含长任务急停 ack）；
+合同委托跨设备（`pi/opencode` 远端机器判据 + `pi/claude` 恢复 SSH 实测），
+对端判据回传/哈希合并/回执与 enforcement 标注、执行期无协同卡。
+**与 SSH 互补**：SSH 不可用时仍可经 AO 委托对端 Agent 救回（实测 `systemctl start ssh` 恢复
+`active`/`enabled`）；网络切换或手机热点导致 IP 变化时，在线的对端 Agent 可直接报告当前 IP
+或调整 IP/网络后再接 SSH。
+
 ### 2026-12-20 · **v2.3.1**（上下文回显抽为 AO 通用契约）
 
 **上下文回显不再是某个 harness 自己拼的字符串**：开关、真实数值、文案三层分清楚 ——

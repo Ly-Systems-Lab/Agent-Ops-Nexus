@@ -148,7 +148,9 @@ def test_task_stop_propagation():
         by = {e["id"]: e for e in kids}
         check("worker 标成已退出", by[alive["child_id"]]["after"] == "exited")
         check("escaped 标成 no_pid", by[escaped["child_id"]]["after"] == "no_pid")
-        check("remote 标成 remote", by[remote["child_id"]]["after"] == "remote")
+        check("remote 标成 unreachable（无总线时如实写未确认）",
+              by[remote["child_id"]]["after"] == "unreachable",
+              by[remote["child_id"]]["after"])
         check("未停住列了 2 个", len(ack["not_stopped"]) == 2)
         check("子进程确实死了", sleeper.poll() is not None, str(sleeper.poll()))
         check("worker 令牌已吊销", not st.verify_file(base, alive["child_id"])["ok"])

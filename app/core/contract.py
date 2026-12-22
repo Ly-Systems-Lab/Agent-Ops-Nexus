@@ -20,6 +20,8 @@
 | `plat_status_card(chat, ctype, user)` | 渲染状态卡 | 平台卡片对象 | ④ |
 | `plat_approval_card(req)` | 渲染审批卡 | 平台卡片对象 | ④ |
 | `plat_approval_update_card(token, req, allow, user)` | 审批卡改成已处理 | bool | ③④ |
+| `plat_collab_card(req)` | 渲染协同选择卡（单选端点 / 自定义 / 拒绝） | 平台卡片对象 | ④ |
+| `plat_collab_update_card(token, req, choice, user)` | 协同卡改成已选择/已拒绝/等待自定义 | bool | ③④ |
 
 ## 平台 → 内核（适配器只会调这两个）
 

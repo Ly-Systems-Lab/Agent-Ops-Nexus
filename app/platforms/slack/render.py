@@ -125,6 +125,84 @@ class SlackRenderMixin:
                     r.get("errmsg") or r.get("errcode"))
         return False
 
+
+    # -- v2.4.0：跨端点协同选择卡 --
+
+    def _collab_card(self, req):
+        from core import collab
+        eps = req.get("endpoints") or []
+        try:
+            ct = int(req.get("chat_type") or 2)
+        except (TypeError, ValueError):
+            ct = 2
+        base = {"chatid": req.get("chatid"), "chat_type": ct,
+                "task_id": req.get("collab_id") or ""}
+        lines = ["*草案*：%s" % collab.clip(req.get("draft") or "", 240)]
+        if req.get("proposed_endpoint"):
+            lines.append("*拟用*：`%s`" % req["proposed_endpoint"])
+        lines.append("*可选端点*：")
+        for i, e in enumerate(eps[:collab.CARD_BUTTON_MAX_ENDPOINTS]):
+            lines.append("  " + collab.endpoint_option_line(i, e))
+        ttl = int(req.get("ttl_sec") or 0)
+        actions = []
+        for i in range(min(len(eps), collab.CARD_BUTTON_MAX_ENDPOINTS)):
+            eid = (eps[i] or {}).get("endpoint") if isinstance(eps[i], dict) else str(eps[i])
+            actions.append(self._button("选 %s" % eid,
+                                        {**base, "key": collab.ep_key(i)}))
+        actions.append(self._button("自定义", {**base, "key": collab.COLLAB_CUSTOM_KEY}))
+        actions.append(self._button("拒绝", {**base, "key": collab.COLLAB_REJECT_KEY},
+                                    style="danger"))
+        return [
+            {"type": "header",
+             "text": {"type": "plain_text", "text": "是否开启本次协同？"}},
+            {"type": "section", "text": {"type": "mrkdwn", "text": "\n".join(lines)}},
+            {"type": "context", "elements": [{"type": "mrkdwn",
+             "text": ("_单选端点即授权仅本次；自定义=回复你的想法（不算授权）；"
+                      "拒绝=不开启。%d 秒内不选按拒绝处理。_" % ttl)}]},
+            {"type": "actions", "elements": actions},
+        ]
+
+    def _collab_update_card(self, reply_token, req, choice, userid):
+        from core import collab
+        ch = choice or {}
+        kind = ch.get("kind") or ""
+        if kind == "endpoint":
+            ep = ch.get("endpoint") or "?"
+            proposed = str(req.get("proposed_endpoint") or "")
+            if proposed and proposed != ep:
+                title = "✅ 已选择 %s（改选）" % ep
+                sub = ("实际派给 %s（原拟 %s）；本次已授权（仅本次）。"
+                       % (ep, proposed))
+            else:
+                title = "✅ 已选择 %s" % ep
+                sub = "本次协同已授权（仅本次）。"
+        elif kind == "reject":
+            title = "🚫 已拒绝本次协同"
+            sub = "没有派发任何远端任务。"
+        elif kind == "custom_wait":
+            title = "✏️ 等待你回复自定义想法…"
+            sub = "请直接回复一条文本；这不是授权。"
+        elif kind == "custom":
+            title = "✏️ 已收到自定义想法"
+            sub = "已回给 Agent；本次没有派发。"
+        else:
+            title, sub = "协同卡已处理", ""
+        blocks = [
+            {"type": "header", "text": {"type": "plain_text", "text": title}},
+            {"type": "section", "text": {"type": "mrkdwn",
+             "text": ("*草案*：%s\n*处理*：%s · %s"
+                      % (collab.clip(req.get("draft") or "", 160),
+                         self._user_label(userid), time.strftime("%H:%M:%S")))}},
+            {"type": "context", "elements": [{"type": "mrkdwn",
+             "text": "_%s_" % sub}]},
+        ]
+        r = self.update_card(reply_token, blocks)
+        if r.get("sent"):
+            return True
+        log.warning("[slack][collab] 更新协同卡失败：%s",
+                    r.get("errmsg") or r.get("errcode"))
+        return False
+
     # -- 小工具 --
 
     @staticmethod

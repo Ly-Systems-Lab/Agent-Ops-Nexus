@@ -359,7 +359,8 @@ _HOME_SECRETS = (".claude", ".claude.json", ".ssh")
 _REPO_STORES = ("data/wecom-cli-cc",
                 "data/ledger.db",      # 证据库本体
                 "data/ledger",         # 判据文件 + JSONL 导出
-                "data/tokens")         # P1：scope token（预留）
+                "data/tokens",         # P1：scope token（预留）
+                "data/bus")            # v2.4.0：总线客户端证书/私钥（读到就能绕过强制卡）
 # 按**文件名**判的密钥类文件（任何目录下都算）。为什么必须按名字判：
 # 桥给 CC 带的 `--disallowedTools Read(**/.env)` 只管**工作目录内**的文件访问
 # （2026-11-11 实测：cwd 之外的 `.env` 照样被读出来），所以这条底线得由我们兜。
@@ -369,6 +370,91 @@ _SECRET_RE = re.compile(r"(?:^.*\.(?:pem|key)$)|(?:^id_rsa(?:\..*)?$)", re.I)
 # 命令原文按"词"切开再看文件名 —— 不做整串包含，否则 `environment`、
 # `.env.example`、`.env*` 这类都会误伤。
 _TOKEN_SPLIT = re.compile(r"[\s\"'`;|&()<>,\[\]]+")
+
+
+def _agentctl_unquoted_meta(s):
+    """是否存在**引号外**的 shell 控制符（`; | & > <` 等）或任何位置的命令替换。"""
+    if "`" in s or "$(" in s:
+        return True
+    q = None
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if q:
+            if c == q:
+                q = None
+            elif c == "\\" and q == '"':
+                i += 1
+        else:
+            if c in ("'", '"'):
+                q = c
+            elif c in ";|&><\n\r":
+                return True
+        i += 1
+    return False
+
+
+def _agentctl_kind(cmd, cwd=""):
+    """识别本仓的 `tools/agentctl.py` 调用：返回 probe/endpoints/delegate 或 ""。
+
+    v2.4.0 空白区规则：
+      · `probe` / `endpoints` 是只读探测 → 放行（plan-only 下也放行）；
+      · `delegate` 是协同草案 → **放行给桥**（强制协同卡在桥里；hook 不再叠普通审批卡）。
+    识别必须严格：脚本路径必须解析到**本仓自己的** tools/agentctl.py，且不能带
+    shell 拼接 / 重定向 / 命令替换，否则一律交回原规则（fail-closed）。
+    """
+    s = str(cmd or "").strip()
+    if not s:
+        return ""
+    if _agentctl_unquoted_meta(s):
+        return ""
+    try:
+        toks = shlex.split(s, posix=False)
+    except ValueError:
+        return ""
+    toks = [t.strip().strip('"').strip("'") for t in toks if t.strip()]
+    # 只允许出现 `$CC_AGENTCTL` / `${CC_AGENTCTL}` 这一种 $ 用法
+    for t in toks:
+        if "$" in t and t not in ("$CC_AGENTCTL", "${CC_AGENTCTL}"):
+            return ""
+    idx = None
+    for i, t in enumerate(toks):
+        low = t.replace("\\", "/").lower()
+        if (low == "agentctl.py" or low.endswith("/agentctl.py")
+                or t in ("$CC_AGENTCTL", "${CC_AGENTCTL}")):
+            idx = i
+            break
+    if idx is None or idx == 0 or idx + 1 >= len(toks):
+        return ""
+    exe = os.path.basename(toks[idx - 1]).lower()
+    if not (exe.startswith("python") or exe in ("py", "py.exe")):
+        return ""
+    return _agentctl_valid_script(toks[idx], cwd, idx, toks)
+
+
+def _agentctl_valid_script(script, cwd, idx, toks):
+    here = os.path.dirname(os.path.abspath(__file__))
+    want = os.path.normcase(os.path.realpath(os.path.join(here, "agentctl.py")))
+    cand = script
+    if script in ("$CC_AGENTCTL", "${CC_AGENTCTL}"):
+        cand = os.environ.get("CC_AGENTCTL") or ""
+    if not cand or not os.path.isfile(cand):
+        if cand and not os.path.isabs(cand):
+            base = cwd or os.getcwd()
+            cand2 = os.path.join(base, cand)
+            if os.path.isfile(cand2):
+                cand = cand2
+    if not cand or not os.path.isfile(cand):
+        return ""
+    try:
+        if os.path.normcase(os.path.realpath(cand)) != want:
+            return ""
+    except OSError:
+        return ""
+    sub = toks[idx + 1].lower()
+    if sub in ("probe", "endpoints", "delegate"):
+        return sub
+    return ""
 # 这些字段装的是**路径**；只查它们，不查 `content` / `command` 之类的正文
 # （否则"在文档里写一句 `~/.dws`"也会被拒，那是误伤）。
 _PATH_FIELDS = ("file_path", "notebook_path", "path", "cwd")
@@ -1166,6 +1252,12 @@ def _run(adir):
     #    边界在闸门，不在提示词 —— 模型可以无视提示，闸门不会。
     #    排在"没开审批就放行"之前：起草阶段的安全**不依赖**审批开关。
     if os.environ.get("CC_PLAN_ONLY", "").strip() == "1":
+        # v2.4.0：起草阶段的只读探测（probe/endpoints）走白名单例外；delegate 仍拒绝
+        if name == "Bash":
+            _ak = _agentctl_kind(str((tool_input or {}).get("command") or ""),
+                                 cwd)
+            if _ak in ("probe", "endpoints"):
+                allow(via="plan_only_agentctl")
         if name not in PLAN_ONLY_ALLOW:
             deny("合同起草阶段只做只读调查（%s 不在只读白名单里）。" % name, via="plan_only")
 
@@ -1191,6 +1283,15 @@ def _run(adir):
     policy = ""
     if name == "Bash":
         cmd = str(tool_input.get("command") or "")
+        # v2.4.0 空白区：agentctl 的只读探测直放；delegate 交给桥的强制协同卡把关
+        # （不在这里再叠一张普通审批卡，也不允许 plan-only/readonly 走到这里——
+        #  readonly 的桥注入 CC_PLAN_ONLY=1，已被上面的 plan_only 分支挡住）。
+        _ak = _agentctl_kind(cmd, cwd)
+        if _ak in ("probe", "endpoints"):
+            _log_readonly(adir, cmd)
+            allow(via="agentctl_probe")
+        if _ak == "delegate":
+            allow(via="agentctl_delegate")
         ok, policy = classify_bash(cmd)
         if ok:
             _log_readonly(adir, cmd)
