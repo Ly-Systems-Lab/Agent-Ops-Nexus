@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img alt="License: Apache-2.0" title="许可证：Apache-2.0" src="https://img.shields.io/badge/license-Apache--2.0-2E7D32?style=flat-square"></a>
-  <a href="../../releases"><img alt="Version 2.4.0" title="最新发行版：v2.4.0" src="https://img.shields.io/badge/version-2.4.0-0A7EA4?style=flat-square"></a>
+  <a href="../../releases"><img alt="Version 2.5.0" title="最新发行版：v2.5.0" src="https://img.shields.io/badge/version-2.5.0-0A7EA4?style=flat-square"></a>
   <a href="platforms/README.md"><img alt="Platforms: 3" title="聊天平台：企业微信 / 飞书 / Slack（均已真机验收）" src="https://img.shields.io/badge/platforms-3-4B67B4?style=flat-square"></a>
   <a href="docs/field-reports/README.md"><img alt="Agent-agnostic" title="Agent-agnostic：已实测 Claude Code / Codex / OpenCode / DSH / Hermes / OpenClaw / Bit（含不同设备 / 系统）" src="https://img.shields.io/badge/agent--agnostic-plug--in-4B67B4?style=flat-square"></a>
   <a href="docs/claude-code-wecom-guide.md"><img alt="Docs: human + AI agent" title="接入指南：人 + AI Agent 双读者" src="https://img.shields.io/badge/docs-human%20%2B%20AI%20agent-6A1B9A?style=flat-square"></a>
