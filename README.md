@@ -48,7 +48,7 @@
 | 能力 | 说明 |
 |---|---|
 | 长连接 | 主动外连 `wss://openws.work.weixin.qq.com`；30s 心跳；断线指数退避（3s→30s，连上即重置） |
-| 鉴权 | `from.userid` **白名单**是唯一真正的鉴权；群里的 `@` 只是消息路由。**留空即拒绝启动**（fail-closed） |
+| 鉴权 | 由各平台后台的可见范围 / 可用范围控制（企微「可使用成员 / 可见范围」、飞书「可用范围」、Slack 工作区成员与 App 权限）；群里的 `@` 只是消息路由。桥不做本地白名单 |
 | 群聊 / 私聊 | 群里 `@` 它、私聊直接发；两条路径**各自独立上下文**，默认共用一个 `cwd`，也可用 `CC_CWD_DM` 分开（见教程 §6.11） |
 | 会话 | 每个 `(会话, 用户)` 一份 session，跨消息续接；`/new` 清上下文 |
 | 控制指令 | `/status` `/new` `/stop` `/model` `/platform` —— **忙碌时也即时可用**（`/status` 是按钮卡） |
@@ -117,7 +117,7 @@ python -m venv .venv
 .venv\Scripts\activate            # macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt   # requests + websocket-client + pycryptodome（+ paho-mqtt）
 
-cp .env.example .env              # 填 Bot ID/Secret、你自己的 userid、ANTHROPIC_*
+cp .env.example .env              # 填 Bot ID/Secret、ANTHROPIC_*
 .venv\Scripts\python.exe -X utf8 app\bridge.py
 ```
 
@@ -455,8 +455,7 @@ Agent 发出去的一条消息，同事看到的是你还是机器人，取决�
 
 ## 🛡️ 安全边界
 
-- `from.userid` **白名单**是唯一真正的鉴权；群里 `@` 只是消息路由。
-  **留空 ⇒ 拒绝启动**；要开放全部必须显式 `WECOM_ALLOW_ANYONE=1`。
+- **入口鉴权交给平台后台**：企微在机器人管理页设置「可使用成员 / 可见范围」（可精确到人 / 群），飞书在开发者后台设置「可用范围」，Slack 由工作区成员与 App 访问权限控制；群里 `@` 只是消息路由。桥不再维护本地 userid / open_id 白名单。
 - 想要全自动就把 `CC_PERMISSION_MODE` 改成 `bypassPermissions` —— 那是**一次有意识的选择**。
   ⚠️ 别以为 `acceptEdits` 更安全：实测在 headless 下它**照样执行 Bash**，与全自动无区别。
 - **审批整体默认关（`CC_APPROVAL=0`）**；一旦开启（`CC_APPROVAL=1`），群聊 + 私聊都走闸门、**谁能免卡按发消息的人**（`CC_APPROVAL_AUTO_USERS`），而且**不替代 `dontAsk`**。它的否决权握在

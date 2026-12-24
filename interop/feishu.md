@@ -153,7 +153,7 @@ lark-cli im +messages-send --as bot --chat-id "oc_xxx" --text "Hello"
 ## 7. 已知差异与风险
 
 - 🔴 **官方明确建议：把接了 CLI 的机器人当私人助手用，不要拉群、不要允许其他用户与它交互。**
-  授权后 AI 会以你的用户身份在授权范围内操作 ⇒ **入口白名单是硬前提**。
+  授权后 AI 会以你的用户身份在授权范围内操作 ⇒ **必须在飞书开发者后台把「可用范围」收紧到可信人员**（桥不再做本地 open_id 白名单）。
 - **风控信号默认开**：向官方 HTTPS 域名发请求时带 OS 类型与硬件型号；
   `lark-cli config risk-control off` 可关（建议保持默认）。
 - **DPoP 默认 `preferred`**：新签发凭证优先 DPoP 而非 Bearer。

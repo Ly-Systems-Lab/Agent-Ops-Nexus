@@ -471,6 +471,9 @@ class Runner:
             "init_session_id": init.get("session_id"),
             "raw_path": None,
             "stream_failed": False,
+            # 失败原因可能只在 stderr（如 resume 找不到会话时 result 为空）——
+            # 保留给内核判 resume 失效、也用于回执里别只显示"（无输出）"。
+            "stderr": err.strip()[:4000],
         }
         # 判成功**只看 is_error**（实测失败那次 subtype 仍报 'success'）；没拿到 result 也算失败
         res["ok"] = (not timed_out) and (not stopped) and bool(data) and not data.get("is_error")

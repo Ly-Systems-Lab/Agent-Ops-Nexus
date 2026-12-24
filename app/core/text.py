@@ -85,6 +85,16 @@ def _looks_like_resume_failure(text):
                                 "could not find session", "invalid session"))
 
 
+def _resume_signal(res):
+    """拼出判断 resume 失效要看的文本。
+
+    ⚠️ 新版 claude CLI 在 `--resume` 找不到会话时，只在 **stderr** 打一行
+    `No conversation found with session ID: ...`，stdout 的 result 事件
+    `result` 字段是空串 ⇒ 只看 `text` 会漏判、把用户卡在报错上（2026-12-24 小号实测）。
+    """
+    return "\n".join((res.get("text") or "", res.get("stderr") or ""))
+
+
 def safe_to_retry_resume(res):
     """resume 失效时，**这一轮能不能安全重跑**？返回 (ok, 原因)。
 
@@ -96,7 +106,7 @@ def safe_to_retry_resume(res):
     占任意一条就**不能**重跑：重跑 = 把整条指令再执行一遍 ⇒ 副作用重复
     （重复写入、重复提交、重复调外部服务）。宁可让用户自己核实后再发。
     """
-    if not (res.get("is_error") and _looks_like_resume_failure(res.get("text") or "")):
+    if not (res.get("is_error") and _looks_like_resume_failure(_resume_signal(res))):
         return False, "不是 resume 失效"
     if res.get("tools"):
         return False, f"本轮已执行 {res['tools']} 次工具调用"

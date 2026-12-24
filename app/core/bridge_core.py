@@ -28,7 +28,7 @@ from core.platform_switch import platform_list_text
 from core.exec_identity import describe as _exec_identity
 from core.harness_caps import HarnessCaps, legacy_caps
 from core.task_bus import Reassembler, split_text
-from core.text import _looks_like_resume_failure, safe_to_retry_resume
+from core.text import _looks_like_resume_failure, _resume_signal, safe_to_retry_resume
 
 # P3 语义稽核：**每任务最多 1 次**（契约 §9.4）。用进程级集合去重 ——
 # 自动触发（收尾后台线程）与 `/audit --llm`（人手动）不能同时跑两遍。
@@ -4872,7 +4872,7 @@ class CoreMixin:
             #   · stream_failed     —— 流断了、结果未知
             #   · stopped/timed_out —— 被我们打断或卡住过，执行到哪一步不知道
             # 这些情况下即使错误文本像"会话失效"，也**不重跑**，如实告诉用户。
-            if session_id and res.get("is_error") and _looks_like_resume_failure(res["text"]):
+            if session_id and res.get("is_error") and _looks_like_resume_failure(_resume_signal(res)):
                 retry_ok, why = safe_to_retry_resume(res)
                 if retry_ok:
                     log.warning("[run] resume 失败，改新建会话重跑")
@@ -5029,7 +5029,7 @@ class CoreMixin:
                 msg = "⏹ 已按 `/stop` 停止。"
         elif res["is_error"]:
             msg = (f"❌ **执行出错**（subtype=`{res['subtype']}`，rc={res['rc']}）\n\n"
-                   f"```\n{(res['text'] or '（无输出）')[:3000]}\n```")
+                   f"```\n{(res['text'] or res.get('stderr') or '（无输出）')[:3000]}\n```")
         else:
             msg = res["text"] or "（无文本输出）"
 
@@ -5080,7 +5080,7 @@ class CoreMixin:
                 msg = "⏹ 已按请求停止。"
         elif res["is_error"]:
             msg = (f"❌ 执行出错（subtype=`{res['subtype']}`，rc={res['rc']}）\n\n"
-                   f"```\n{(res['text'] or '（无输出）')[:3000]}\n```")
+                   f"```\n{(res['text'] or res.get('stderr') or '（无输出）')[:3000]}\n```")
         else:
             msg = res["text"] or "（无文本输出）"
         # 同 `_report`：`/stop` 自动收口的拒绝是停止的副作用，不再追加拦截行。
